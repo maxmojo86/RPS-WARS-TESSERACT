@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { FACTIONS, FACTION_META, TUNING, type FactionId } from '../tuning';
+import { FACTIONS, FACTION_META, TUNING, isPressureSkill, type FactionId } from '../tuning';
 import type { GameEvent, MatchSnapshot } from '../types';
 import {
   animateAthleteRig,
@@ -55,6 +55,13 @@ export class TesseractScene {
   private selectionChevron: THREE.Mesh;
   private aimArrowGroup: THREE.Group;
 
+  // Locked rival reticle & tether while charging a matchup skill
+  private lockReticleGroup: THREE.Group;
+  private lockRing: THREE.Mesh;
+  private lockDiamond: THREE.Mesh;
+  private lockTetherLine: THREE.Line;
+  private lockTetherPos: Float32Array;
+
   private restartZoneGroup: THREE.Group;
   private restartRing: THREE.Mesh;
   private restartDome: THREE.Mesh;
@@ -86,7 +93,6 @@ export class TesseractScene {
     this.renderer.domElement.style.height = '100%';
     container.appendChild(this.renderer.domElement);
 
-    // WebGL context loss safety
     this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
     });
@@ -95,16 +101,13 @@ export class TesseractScene {
     this.scene.background = new THREE.Color(0x0b111b);
     this.scene.fog = new THREE.FogExp2(0x0b111b, 0.0048);
 
-    // Mandatory studio environment map for crisp metallic & origami PBR reflections
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     pmremGenerator.dispose();
 
-    // Fixed elevated broadcast camera keeping ALL three goals clearly visible
     this.camera = new THREE.PerspectiveCamera(42, 16 / 9, 1, 260);
     this.updateCameraForViewport(container.clientWidth || 1280, container.clientHeight || 720);
 
-    // 3-Point Stadium Lighting Rig (warm key + cool hemisphere fill + crisp rim)
     const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x143326, 0.82);
     hemiLight.position.set(0, 60, 0);
     this.scene.add(hemiLight);
@@ -129,12 +132,10 @@ export class TesseractScene {
     rimLight.position.set(-28, 34, -36);
     this.scene.add(rimLight);
 
-    // Build Tesseract Stadium
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.stadium = buildTesseractStadium(maxAniso, !this.isSoftwareGl);
     this.scene.add(this.stadium.group);
 
-    // Build all 33 low-poly composite athletes (11 per faction)
     const sharedMats = createSharedAthleteMaterials();
     for (const f of FACTIONS) {
       for (let idx = 0; idx < TUNING.SQUAD_SIZE; idx++) {
@@ -145,7 +146,7 @@ export class TesseractScene {
       }
     }
 
-    // Build high-contrast geodesic Ball + ground contact shadow + halo ring
+    // Ball + shadow + halo
     this.ballGroup = new THREE.Group();
     const ballGeo = new THREE.IcosahedronGeometry(TUNING.BALL_RADIUS, 1);
     const ballMat = new THREE.MeshStandardMaterial({
@@ -195,7 +196,7 @@ export class TesseractScene {
     this.ballHalo.position.y = 0.06;
     this.scene.add(this.ballHalo);
 
-    // Selected Athlete Indicator (ground ring + floating chevron + directional aim arrow)
+    // Selected Athlete Indicator
     this.selectionGroup = new THREE.Group();
     const selRingGeo = new THREE.RingGeometry(1.25, 1.62, 24);
     selRingGeo.rotateX(-Math.PI / 2);
@@ -246,10 +247,48 @@ export class TesseractScene {
     arrowMesh.position.set(0, 0.1, 2.35);
     this.aimArrowGroup.add(arrowMesh);
     this.selectionGroup.add(this.aimArrowGroup);
-
     this.scene.add(this.selectionGroup);
 
-    // Restart Protection Zone Ring & Low Hex Perimeter
+    // Locked Rival Target Reticle & Tether Line (visible while charging a matchup skill!)
+    this.lockReticleGroup = new THREE.Group();
+    const lockRingGeo = new THREE.RingGeometry(1.45, 1.85, 4);
+    lockRingGeo.rotateX(-Math.PI / 2);
+    this.lockRing = new THREE.Mesh(
+      lockRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.95,
+        depthWrite: false,
+      }),
+    );
+    this.lockRing.position.y = 0.11;
+
+    this.lockDiamond = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.42, 0),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    );
+    this.lockDiamond.position.y = 3.45;
+    this.lockReticleGroup.add(this.lockRing, this.lockDiamond);
+    this.lockReticleGroup.visible = false;
+    this.scene.add(this.lockReticleGroup);
+
+    this.lockTetherPos = new Float32Array(6);
+    const tetherGeo = new THREE.BufferGeometry();
+    tetherGeo.setAttribute('position', new THREE.BufferAttribute(this.lockTetherPos, 3));
+    this.lockTetherLine = new THREE.Line(
+      tetherGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.65,
+      }),
+    );
+    this.lockTetherLine.visible = false;
+    this.scene.add(this.lockTetherLine);
+
+    // Restart Protection Zone
     this.restartZoneGroup = new THREE.Group();
     const rzRingGeo = new THREE.RingGeometry(
       TUNING.RESTART_ZONE_RADIUS - 0.35,
@@ -292,7 +331,7 @@ export class TesseractScene {
     this.restartZoneGroup.visible = false;
     this.scene.add(this.restartZoneGroup);
 
-    // Pooled 3D Impact Burst Rings (zero GC during gameplay)
+    // Pooled 3D Impact Burst Rings
     const burstGeo = new THREE.RingGeometry(0.45, 0.92, 18);
     burstGeo.rotateX(-Math.PI / 2);
     for (let i = 0; i < 16; i++) {
@@ -326,9 +365,6 @@ export class TesseractScene {
   private updateCameraForViewport(width: number, height: number): void {
     const aspect = width / Math.max(1, height);
     this.camera.aspect = aspect;
-
-    // Ensure the full hexagon (width ~76, depth ~68) + all three goals remain comfortably inside view!
-    // On narrower/portrait viewports, pull back along the fixed broadcast sightline.
     const distScale = aspect < 1.35 ? Math.min(1.65, 1.35 / Math.max(0.55, aspect)) : 1.0;
     this.camera.fov = 40;
     this.camera.position.set(0, 56 * distScale, 50 * distScale);
@@ -355,9 +391,14 @@ export class TesseractScene {
       if (ev.kind === 'wall_bank' && ev.wallEdge !== undefined) {
         this.wallFlashTimers.set(ev.wallEdge, 0.32);
         this.spawnBurst(ev.x, ev.z, 0xe2e8f0, 2.8, 0.25);
-      } else if (ev.kind === 'clash_signature') {
+      } else if (ev.kind === 'clash_reversal') {
         const col = ev.faction ? FACTION_META[ev.faction].accentNum : 0xffffff;
-        this.spawnBurst(ev.x, ev.z, col, 6.2, 0.5);
+        this.spawnBurst(ev.x, ev.z, col, 6.6, 0.52);
+      } else if (ev.kind === 'clash_pressure') {
+        const col = ev.faction ? FACTION_META[ev.faction].colorNum : 0xfbbf24;
+        this.spawnBurst(ev.x, ev.z, col, 4.6, 0.38);
+      } else if (ev.kind === 'clash_intercept') {
+        this.spawnBurst(ev.x, ev.z, 0xf43f5e, 5.2, 0.4);
       } else if (ev.kind === 'clash_rps') {
         const col = ev.faction ? FACTION_META[ev.faction].colorNum : 0xffffff;
         this.spawnBurst(ev.x, ev.z, col, 5.4, 0.45);
@@ -366,6 +407,8 @@ export class TesseractScene {
       } else if (ev.kind === 'clash_uncontested') {
         const col = ev.faction ? FACTION_META[ev.faction].colorNum : 0xf8fafc;
         this.spawnBurst(ev.x, ev.z, col, 3.6, 0.34);
+      } else if (ev.kind === 'sig_cancel') {
+        this.spawnBurst(ev.x, ev.z, 0x94a3b8, 2.2, 0.25);
       } else if (ev.kind === 'goal') {
         const col = ev.faction ? FACTION_META[ev.faction].colorNum : 0xffffff;
         this.spawnBurst(ev.x, ev.z, col, 11.5, 0.85);
@@ -383,10 +426,8 @@ export class TesseractScene {
     if (this.disposed) return;
     this.elapsedSec += dt;
 
-    // Gentle architectural rotation on overhead crown
     this.stadium.tesseractCrown.rotation.y = this.elapsedSec * 0.04;
 
-    // Update all 33 athlete rigs
     for (const a of snapshot.athletes) {
       const rig = this.athleteRigs.get(a.id);
       if (rig) {
@@ -410,14 +451,16 @@ export class TesseractScene {
 
     this.ballHalo.position.set(b.x, 0.06, b.z);
     const haloMat = this.ballHalo.material as THREE.MeshBasicMaterial;
-    if (b.lastTouchFaction) {
+    if (b.isGroundPass && b.livePassOriginFaction) {
+      haloMat.color.setHex(FACTION_META[b.livePassOriginFaction].accentNum);
+    } else if (b.lastTouchFaction) {
       haloMat.color.setHex(FACTION_META[b.lastTouchFaction].colorNum);
     } else {
       haloMat.color.setHex(0xffffff);
     }
     this.ballHalo.scale.setScalar(1 + Math.sin(this.elapsedSec * 6) * 0.08);
 
-    // Update Selected Athlete Indicator & Aimed Rival Goal Highlight
+    // Selected Athlete Indicator
     const mgr = localFaction ? snapshot.managers[localFaction] : null;
     const selected = mgr
       ? snapshot.athletes.find((a) => a.id === mgr.selectedAthleteId) ?? null
@@ -437,7 +480,50 @@ export class TesseractScene {
       this.selectionGroup.visible = false;
     }
 
-    // Highlight aimed rival goal when local player has possession
+    // Locked Rival Reticle & Tether Line while charging (or executing a locked skill)
+    const activeTargetId =
+      mgr?.lockedTargetId ?? (selected && selected.actionPhase !== 'none' ? selected.actionTargetId : null);
+    const activeSkill =
+      mgr?.lockedSkill ??
+      (selected && selected.actionType !== 'none' && selected.actionType !== 'poke' && selected.actionType !== 'standard_clash'
+        ? selected.actionType
+        : null);
+    const lockedTarget = activeTargetId
+      ? snapshot.athletes.find((a) => a.id === activeTargetId) ?? null
+      : null;
+
+    if (selected && lockedTarget && activeSkill && lockedTarget.benchedTimer <= 0) {
+      this.lockReticleGroup.visible = true;
+      this.lockReticleGroup.position.set(lockedTarget.x, 0, lockedTarget.z);
+      this.lockRing.rotation.z = this.elapsedSec * 2.8;
+      this.lockDiamond.rotation.y = this.elapsedSec * 4.0;
+      this.lockDiamond.position.y = 3.45 + Math.sin(this.elapsedSec * 9) * 0.2;
+
+      const isPress = isPressureSkill(activeSkill);
+      const reticleColor = selected.chargeReady
+        ? 0xffffff
+        : isPress
+          ? FACTION_META[selected.faction].colorNum
+          : FACTION_META[lockedTarget.faction].accentNum;
+
+      (this.lockRing.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+      (this.lockDiamond.material as THREE.MeshBasicMaterial).color.setHex(reticleColor);
+
+      this.lockTetherLine.visible = true;
+      this.lockTetherPos[0] = selected.x;
+      this.lockTetherPos[1] = 0.25;
+      this.lockTetherPos[2] = selected.z;
+      this.lockTetherPos[3] = lockedTarget.x;
+      this.lockTetherPos[4] = 0.25;
+      this.lockTetherPos[5] = lockedTarget.z;
+      (this.lockTetherLine.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (this.lockTetherLine.material as THREE.LineBasicMaterial).color.setHex(reticleColor);
+    } else {
+      this.lockReticleGroup.visible = false;
+      this.lockTetherLine.visible = false;
+    }
+
+    // Highlight aimed rival goal
     for (const f of FACTIONS) {
       const h = this.stadium.aimedGoalHighlights[f];
       const isAimed = Boolean(mgr && mgr.aimedGoalFaction === f);
@@ -447,7 +533,7 @@ export class TesseractScene {
       }
     }
 
-    // Restart Protection Zone visual
+    // Restart Protection Zone
     if (snapshot.restartProtectionTimer > 0 && snapshot.restartFaction) {
       this.restartZoneGroup.visible = true;
       this.restartZoneGroup.position.set(snapshot.restartCenterX, 0, snapshot.restartCenterZ);
@@ -478,7 +564,7 @@ export class TesseractScene {
       }
     }
 
-    // Update pooled 3D burst rings
+    // Pooled 3D burst rings
     for (const burst of this.bursts) {
       if (!burst.active) continue;
       burst.age += dt;
@@ -503,7 +589,7 @@ export class TesseractScene {
   public dispose(): void {
     this.disposed = true;
     this.scene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) {
         obj.geometry?.dispose();
         if (Array.isArray(obj.material)) {
           obj.material.forEach((m) => m.dispose());

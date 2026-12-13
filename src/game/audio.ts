@@ -53,7 +53,7 @@ export class StadiumAudio {
         utter.volume = 0.95;
         window.speechSynthesis.speak(utter);
       } catch {
-        // Speech playback unavailable; match proceeds cleanly with caption!
+        // Speech playback unavailable; match proceeds cleanly with caption
       }
     }
   }
@@ -89,7 +89,6 @@ export class StadiumAudio {
   }
 
   private playStadiumFanfare(): void {
-    // Architectural stadium triad chord (C4 - G4 - C5)
     this.playTone(261.6, 261.6, 0.55, 'triangle', 0.09, 0.0);
     this.playTone(392.0, 392.0, 0.55, 'triangle', 0.08, 0.07);
     this.playTone(523.2, 523.2, 0.72, 'sine', 0.09, 0.14);
@@ -114,16 +113,26 @@ export class StadiumAudio {
         this.playTone(520, 340, 0.11, 'sine', 0.1);
         break;
       case 'sig_ready':
-        // Crisp short ready cue when signature hold becomes available
         this.playTone(587.3, 880, 0.11, 'sine', 0.09);
         break;
+      case 'sig_cancel':
+        // Distinct low double-drop cue when target is missing or lost
+        this.playTone(310, 190, 0.09, 'triangle', 0.08);
+        this.playTone(190, 120, 0.1, 'triangle', 0.07, 0.07);
+        break;
       case 'sig_trigger':
-        if (ev.actionType === 'sig_rock') {
+        if (ev.actionType === 'shoulder_drive') {
+          this.playTone(190, 95, 0.18, 'sawtooth', 0.14);
+        } else if (ev.actionType === 'brace') {
           this.playTone(135, 62, 0.24, 'triangle', 0.18);
-        } else if (ev.actionType === 'sig_scissors') {
-          this.playTone(760, 290, 0.16, 'sawtooth', 0.11);
-        } else if (ev.actionType === 'sig_paper') {
-          this.playTone(340, 620, 0.17, 'sine', 0.11);
+        } else if (ev.actionType === 'paper_wrap') {
+          this.playTone(440, 580, 0.14, 'sine', 0.1);
+        } else if (ev.actionType === 'fold_wrap') {
+          this.playTone(340, 720, 0.18, 'sine', 0.12);
+        } else if (ev.actionType === 'cut_lane') {
+          this.playTone(920, 480, 0.14, 'triangle', 0.12);
+        } else if (ev.actionType === 'cross_cut') {
+          this.playTone(760, 290, 0.17, 'sawtooth', 0.12);
         }
         break;
       case 'whiff':
@@ -132,12 +141,21 @@ export class StadiumAudio {
       case 'clash_uncontested':
         this.playTone(180, 75, 0.16, 'triangle', 0.15);
         break;
+      case 'clash_pressure':
+        // Crisp football bump/strip thump (distinct from reversal gong)
+        this.playTone(240, 110, 0.18, 'triangle', 0.15);
+        this.playTone(480, 340, 0.12, 'sine', 0.09, 0.03);
+        break;
+      case 'clash_intercept':
+        // Clean metallic lane-cut interception snap
+        this.playTone(587.3, 987.7, 0.16, 'triangle', 0.14);
+        this.playTone(880, 1174.6, 0.14, 'sine', 0.09, 0.05);
+        break;
       case 'clash_rps':
         this.playTone(150, 55, 0.26, 'sawtooth', 0.16);
         this.playTone(440, 660, 0.22, 'triangle', 0.12, 0.04);
         break;
-      case 'clash_signature':
-        // Resonant counter impact gong
+      case 'clash_reversal':
         this.playTone(120, 48, 0.34, 'sawtooth', 0.18);
         this.playTone(523.2, 783.9, 0.28, 'triangle', 0.14, 0.03);
         this.playTone(1046.5, 1046.5, 0.22, 'sine', 0.08, 0.07);

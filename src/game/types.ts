@@ -1,4 +1,4 @@
-import type { FactionId } from './tuning';
+import type { FactionId, MatchupSkillType } from './tuning';
 
 export type AthleteRole = 'gk' | 'def' | 'mid' | 'fwd';
 
@@ -6,9 +6,7 @@ export type ActionType =
   | 'none'
   | 'poke'
   | 'standard_clash'
-  | 'sig_scissors'
-  | 'sig_rock'
-  | 'sig_paper';
+  | MatchupSkillType;
 
 export type ActionPhase = 'none' | 'windup' | 'active' | 'recovery';
 
@@ -32,18 +30,23 @@ export interface AthleteState {
   actionTimer: number;
   actionDirX: number;
   actionDirZ: number;
+  actionTargetId: string | null; // locked rival ID for charged matchup skills
   actionCommittedHit: boolean;
   actionId: number;
 
-  // Signature charge / Paper evade state
+  // Matchup skill charge / lock / Paper evade state
   chargingHoldSec: number; // >0 while holding K without possession
   chargeReady: boolean;
+  chargeLockedTargetId: string | null;
+  chargeLockedSkill: MatchupSkillType | null;
+  chargeCancelledTimer: number;
   paperEvadeTimer: number;
   paperEvadeCooldown: number;
   paperEvadeDirX: number;
   paperEvadeDirZ: number;
-  paperBaitTimer: number; // time remaining where this Paper athlete has a live bait window
-  baitedByPaperId: string | null; // set on an attacker who missed near a Paper athlete
+  paperBaitTimer: number;
+  baitedByPaperId: string | null;
+  baitedActionId: number; // ties Paper's bait strictly to this specific missed attack!
   baitedExpireTimer: number;
 
   // Status timers
@@ -60,6 +63,8 @@ export interface BallState {
   x: number;
   y: number;
   z: number;
+  prevX: number;
+  prevZ: number;
   vx: number;
   vy: number;
   vz: number;
@@ -68,6 +73,10 @@ export interface BallState {
   lastTouchAthleteId: string | null;
   passTargetId: string | null;
   passLockTimer: number;
+  // Live ground pass origin tracking for Scissors -> Paper Cut the Lane
+  isGroundPass: boolean;
+  livePassOriginFaction: FactionId | null;
+  livePassOriginAthleteId: string | null;
   lastWallHitEdge: number;
   lastWallHitTimer: number;
 }
@@ -76,7 +85,7 @@ export interface ManagerInput {
   moveX: number; // screen-anchored X (-1..1)
   moveZ: number; // screen-anchored Z (-1..1)
   action1Pressed: boolean; // J: edge-triggered pass or poke
-  action2Down: boolean; // K: held state (shoot on press w/ ball; tap=clash / hold+release=signature w/o ball)
+  action2Down: boolean; // K: held state (shoot w/ ball; tap=Standard Clash / hold+release=Matchup Skill)
   switchPressed: boolean; // Q: edge-triggered switch athlete
 }
 
@@ -90,10 +99,15 @@ export interface ManagerState {
   prevAction2Down: boolean;
   holdDuration: number;
   holdStartedWithoutBall: boolean;
+  lockedTargetId: string | null;
+  lockedSkill: MatchupSkillType | null;
+  chargeCancelled: boolean;
+  chargeCancelReason: string | null;
   aiReactionTimer: number;
   aiSignatureCooldown: number;
   aiPassTimer: number;
   aiPendingClashDelay: number;
+  aiDesiredSkill: MatchupSkillType | null;
 }
 
 export type MatchPhase = 'kickoff' | 'playing' | 'goal_celebration' | 'finished';
@@ -108,10 +122,13 @@ export interface GameEvent {
     | 'poke'
     | 'wall_bank'
     | 'clash_rps'
-    | 'clash_signature'
+    | 'clash_reversal'
+    | 'clash_pressure'
+    | 'clash_intercept'
     | 'clash_uncontested'
     | 'clash_trade'
     | 'sig_ready'
+    | 'sig_cancel'
     | 'sig_trigger'
     | 'whiff';
   x: number;

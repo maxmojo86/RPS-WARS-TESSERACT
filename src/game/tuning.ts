@@ -1,7 +1,7 @@
 /**
  * Central gameplay tuning file for RPS WARS: TESSERACT.
- * All pitch geometry, physics, movement, clash reaches, timings,
- * recovery windows, bench rules, and AI reaction values live here.
+ * All pitch geometry, physics, movement, target locking, six matchup skills,
+ * reaches, timings, recovery windows, bench rules, and AI reaction values live here.
  */
 
 export const TUNING = {
@@ -46,12 +46,13 @@ export const TUNING = {
 
   // Passing & Shooting
   PASS_SPEED: 25.5,
-  PASS_ASSIST_CONE_DOT: 0.62, // cosine of assist half-angle (~51 deg)
+  PASS_ASSIST_CONE_DOT: 0.62,
   PASS_MAX_RANGE: 38.0,
   PASS_LOCK_DURATION: 0.85,
+  PASS_MIN_LIVE_SPEED: 3.5, // below this speed a pass is no longer a live ground pass
   SHOT_SPEED: 34.5,
   SHOT_LIFT_VY: 4.2,
-  SHOT_ASSIST_CONE_DOT: 0.86, // subtle assist toward rival goal when aimed near it
+  SHOT_ASSIST_CONE_DOT: 0.86,
 
   // Poke (J without possession)
   POKE_WINDUP: 0.05,
@@ -62,10 +63,14 @@ export const TUNING = {
   POKE_LUNGE_SPEED: 6.5,
   POKE_BALL_IMPULSE: 10.5,
 
-  // Clash input thresholds (K without possession)
-  SIGNATURE_HOLD_MIN: 0.22, // hold >= 0.22s then release triggers signature
+  // Clash input & Target Lock thresholds (K without possession)
+  SIGNATURE_HOLD_MIN: 0.22, // hold >= 0.22s then release triggers locked matchup skill
   SIGNATURE_CHARGE_MAX: 1.2, // visual charge cap (holding longer gives no extra benefit)
-  CLASH_BALL_PROXIMITY: 9.5, // clash must land near the ball (or involve carrier)
+  CLASH_BALL_PROXIMITY: 10.5, // clash must land near the ball (or involve carrier)
+  LOCK_TARGET_MAX_DIST: 17.5, // max distance from attacker to lock a rival on charge start
+  LOCK_TARGET_BREAK_DIST: 21.5, // distance beyond which an already-locked target breaks
+  LOCK_TARGET_BALL_PROXIMITY: 16.5, // locked rival must be near the ball (or carrying it)
+  LOCK_TARGET_AIM_DOT: 0.32, // cosine of aim cone for locking target on charge start
 
   // Standard Clash (K tap without possession)
   STANDARD_WINDUP: 0.09,
@@ -74,36 +79,72 @@ export const TUNING = {
   STANDARD_REACH: 3.15,
   STANDARD_ARC_DOT: 0.42,
   STANDARD_LUNGE_SPEED: 14.5,
+  FRONTAL_CLASH_FACE_DOT: 0.42, // each attacker facing target
+  FRONTAL_CLASH_OPPOSE_DOT: -0.35, // attackers opposing one another head-on
 
-  // Scissors Signature — Cross-Cut (release with sideways aim)
+  // === THREE PRESSURE MOVES (football advantage, NEVER bench) ===
+
+  // 1. ROCK -> SCISSORS: SHOULDER DRIVE
+  SHOULDER_DRIVE_WINDUP: 0.08,
+  SHOULDER_DRIVE_ACTIVE: 0.20,
+  SHOULDER_DRIVE_RECOVERY: 0.45,
+  SHOULDER_DRIVE_SPEED: 17.5,
+  SHOULDER_DRIVE_REACH: 3.2,
+  SHOULDER_DRIVE_ARC_DOT: 0.48,
+  SHOULDER_DRIVE_COMMIT_DOT: 0.35, // Scissors committing straight into Rock's lane
+  SHOULDER_DRIVE_BUMP_SPEED: 13.0,
+  SHOULDER_DRIVE_STAGGER_SEC: 0.52,
+
+  // 2. PAPER -> ROCK: WRAP
+  PAPER_PRESSURE_WINDUP: 0.08,
+  PAPER_PRESSURE_ACTIVE: 0.18,
+  PAPER_PRESSURE_RECOVERY: 0.46,
+  PAPER_PRESSURE_SPEED: 13.8,
+  PAPER_PRESSURE_REACH: 3.75,
+  PAPER_PRESSURE_ARC_DOT: 0.42,
+  PAPER_PRESSURE_FLANK_MAX_FRONT_DOT: 0.48, // Paper must reach Rock's exposed side
+  PAPER_PRESSURE_ROCK_PLANTED_SPEED: 4.8, // Rock is planted/slow or mid-action/recovering
+  PAPER_PRESSURE_PULL_SPEED: 10.5,
+  PAPER_PRESSURE_STAGGER_SEC: 0.48,
+
+  // 3. SCISSORS -> PAPER: CUT THE LANE
+  CUT_LANE_WINDUP: 0.05,
+  CUT_LANE_ACTIVE: 0.24,
+  CUT_LANE_RECOVERY: 0.46,
+  CUT_LANE_SPEED: 24.0,
+  CUT_LANE_INTERCEPT_RADIUS: 2.45, // physical crossing radius against live Paper ground pass
+  CUT_LANE_FIRST_TOUCH_SPEED: 11.8, // controllable first-touch carry speed in cut direction
+
+  // === THREE REVERSALS (spill ball & 10s bench, cap 2, GK crease protected) ===
+
+  // 4. ROCK -> PAPER: BRACE
+  ROCK_WINDUP: 0.03,
+  ROCK_ACTIVE: 0.36,
+  ROCK_RECOVERY: 0.46,
+  ROCK_BRACE_RADIUS: 3.45,
+  ROCK_BRACE_FRONT_DOT: 0.45,
+
+  // 5. PAPER -> SCISSORS: FOLD & WRAP
+  PAPER_EVADE_SPEED: 15.5,
+  PAPER_EVADE_DURATION: 0.22,
+  PAPER_EVADE_COOLDOWN: 0.55,
+  PAPER_BAIT_DETECT_RADIUS: 6.4,
+  PAPER_BAIT_MEMORY_SEC: 0.85,
+  PAPER_WINDUP: 0.10,
+  PAPER_ACTIVE: 0.18,
+  PAPER_RECOVERY: 0.52,
+  PAPER_WRAP_REACH: 4.15,
+  PAPER_WRAP_ARC_DOT: 0.48,
+  PAPER_WRAP_LUNGE_SPEED: 15.0,
+
+  // 6. SCISSORS -> ROCK: CROSS-CUT
   SCISSORS_WINDUP: 0.07,
   SCISSORS_ACTIVE: 0.22,
   SCISSORS_RECOVERY: 0.48,
   SCISSORS_BURST_SPEED: 22.5,
   SCISSORS_REACH: 3.35,
   SCISSORS_ARC_DOT: 0.22,
-  SCISSORS_FLANK_MAX_FRONT_DOT: 0.52, // defender facing dot < 0.52 means Scissors reached their flank/side
-  SCISSORS_SIDEWAYS_MIN_SIN: 0.25, // sideways aim threshold relative to rival or current facing
-
-  // Rock Signature — Brace (plant on release; active window starts ONLY on release)
-  ROCK_WINDUP: 0.03,
-  ROCK_ACTIVE: 0.36,
-  ROCK_RECOVERY: 0.46,
-  ROCK_BRACE_RADIUS: 3.45,
-  ROCK_BRACE_FRONT_DOT: 0.45, // incoming clash must arrive from Rock's front cone
-
-  // Paper Signature — Fold & Wrap (backstep on hold + moving back; wrap forward on release)
-  PAPER_EVADE_SPEED: 15.5,
-  PAPER_EVADE_DURATION: 0.22,
-  PAPER_EVADE_COOLDOWN: 0.55,
-  PAPER_BAIT_DETECT_RADIUS: 6.2, // rival missing a clash near Paper marks them baited
-  PAPER_BAIT_MEMORY_SEC: 0.85,
-  PAPER_WINDUP: 0.10,
-  PAPER_ACTIVE: 0.18,
-  PAPER_RECOVERY: 0.52, // visible recovery on miss
-  PAPER_WRAP_REACH: 4.15, // slightly longer reach than standard clash (3.15)
-  PAPER_WRAP_ARC_DOT: 0.48,
-  PAPER_WRAP_LUNGE_SPEED: 15.0,
+  SCISSORS_FLANK_MAX_FRONT_DOT: 0.52,
 
   // Outcomes: Knockdown, Push, Spill, Benching
   KNOCKDOWN_SEC: 1.05,
@@ -117,7 +158,7 @@ export const TUNING = {
   // AI Behavior & Reaction Delays (readable & baitable)
   AI_REACTION_DELAY_MIN: 0.24,
   AI_REACTION_DELAY_MAX: 0.36,
-  AI_SIGNATURE_COOLDOWN: 3.2,
+  AI_SIGNATURE_COOLDOWN: 2.6,
   AI_PASS_DECISION_INTERVAL: 0.45,
   AI_SHOOT_RANGE: 22.5,
   AI_GK_DIVE_SPEED: 13.5,
@@ -125,11 +166,105 @@ export const TUNING = {
 
 export type FactionId = 'rock' | 'paper' | 'scissors';
 
+export type MatchupSkillType =
+  | 'shoulder_drive' // Rock -> Scissors (Pressure)
+  | 'paper_wrap' // Paper -> Rock (Pressure)
+  | 'cut_lane' // Scissors -> Paper (Pressure)
+  | 'brace' // Rock -> Paper (Reversal)
+  | 'fold_wrap' // Paper -> Scissors (Reversal)
+  | 'cross_cut'; // Scissors -> Rock (Reversal)
+
+export type SkillCategory = 'pressure' | 'reversal';
+
+export interface SkillMeta {
+  id: MatchupSkillType;
+  name: string;
+  category: SkillCategory;
+  attacker: FactionId;
+  target: FactionId;
+  hint: string;
+}
+
+export const MATCHUP_SKILLS: Record<MatchupSkillType, SkillMeta> = {
+  shoulder_drive: {
+    id: 'shoulder_drive',
+    name: 'Shoulder Drive',
+    category: 'pressure',
+    attacker: 'rock',
+    target: 'scissors',
+    hint: 'Drive straight through a committing Scissors to bump the ball loose',
+  },
+  paper_wrap: {
+    id: 'paper_wrap',
+    name: 'Wrap',
+    category: 'pressure',
+    attacker: 'paper',
+    target: 'rock',
+    hint: 'Steer onto a planted or recovering Rock flank to pull the ball loose',
+  },
+  cut_lane: {
+    id: 'cut_lane',
+    name: 'Cut the Lane',
+    category: 'pressure',
+    attacker: 'scissors',
+    target: 'paper',
+    hint: 'Dash across a live Paper ground pass to intercept with a clean touch',
+  },
+  brace: {
+    id: 'brace',
+    name: 'Brace',
+    category: 'reversal',
+    attacker: 'rock',
+    target: 'paper',
+    hint: 'Plant on release to counter an incoming frontal Paper clash',
+  },
+  fold_wrap: {
+    id: 'fold_wrap',
+    name: 'Fold & Wrap',
+    category: 'reversal',
+    attacker: 'paper',
+    target: 'scissors',
+    hint: 'Backstep to make Scissors miss, then wrap during recovery',
+  },
+  cross_cut: {
+    id: 'cross_cut',
+    name: 'Cross-Cut',
+    category: 'reversal',
+    attacker: 'scissors',
+    target: 'rock',
+    hint: 'Burst diagonally onto Rock’s flank during a committed move or recovery',
+  },
+};
+
+export function getMatchupSkill(
+  attacker: FactionId,
+  target: FactionId,
+): MatchupSkillType | null {
+  if (attacker === target) return null;
+  if (attacker === 'rock') {
+    return target === 'scissors' ? 'shoulder_drive' : 'brace';
+  }
+  if (attacker === 'paper') {
+    return target === 'rock' ? 'paper_wrap' : 'fold_wrap';
+  }
+  return target === 'paper' ? 'cut_lane' : 'cross_cut';
+}
+
+export function isPressureSkill(skill: MatchupSkillType): boolean {
+  return MATCHUP_SKILLS[skill].category === 'pressure';
+}
+
+export function isReversalSkill(skill: MatchupSkillType): boolean {
+  return MATCHUP_SKILLS[skill].category === 'reversal';
+}
+
 export const FACTIONS: readonly FactionId[] = ['rock', 'paper', 'scissors'] as const;
 
 export interface FactionMeta {
   id: FactionId;
   name: string;
+  pressureSkill: MatchupSkillType;
+  reversalSkill: MatchupSkillType;
   signatureName: string;
   signatureHint: string;
   beats: FactionId;
@@ -143,21 +278,14 @@ export interface FactionMeta {
   goalEdgeIndex: number; // edge index on flat-top hexagon (0..5)
 }
 
-/**
- * Flat-top hexagon edges (outward normal angles in XZ plane, 0 = +X, +90deg = +Z):
- * Edge 0: -90 deg (Top / -Z)          -> Scissors goal
- * Edge 1: -30 deg (Top-Right)         -> Rebound wall
- * Edge 2: +30 deg (Bottom-Right)      -> Paper goal
- * Edge 3: +90 deg (Bottom / +Z)       -> Rebound wall (unobstructed camera foreground!)
- * Edge 4: +150 deg (Bottom-Left)      -> Rock goal
- * Edge 5: -150 deg (Top-Left)         -> Rebound wall
- */
 export const FACTION_META: Record<FactionId, FactionMeta> = {
   rock: {
     id: 'rock',
     name: 'Rock',
-    signatureName: 'Brace',
-    signatureHint: 'Release to plant and counter frontal clashes',
+    pressureSkill: 'shoulder_drive',
+    reversalSkill: 'brace',
+    signatureName: 'Shoulder Drive / Brace',
+    signatureHint: 'Pressure Scissors with Shoulder Drive · Reverse Paper with Brace',
     beats: 'scissors',
     losesTo: 'paper',
     colorHex: '#F59E0B',
@@ -171,8 +299,10 @@ export const FACTION_META: Record<FactionId, FactionMeta> = {
   paper: {
     id: 'paper',
     name: 'Paper',
-    signatureName: 'Fold & Wrap',
-    signatureHint: 'Hold + move back to evade, release toward recovering rival',
+    pressureSkill: 'paper_wrap',
+    reversalSkill: 'fold_wrap',
+    signatureName: 'Wrap / Fold & Wrap',
+    signatureHint: 'Pressure Rock with Wrap · Reverse Scissors with Fold & Wrap',
     beats: 'rock',
     losesTo: 'scissors',
     colorHex: '#38BDF8',
@@ -186,8 +316,10 @@ export const FACTION_META: Record<FactionId, FactionMeta> = {
   scissors: {
     id: 'scissors',
     name: 'Scissors',
-    signatureName: 'Cross-Cut',
-    signatureHint: 'Release with sideways aim to cut a rival flank mid-move',
+    pressureSkill: 'cut_lane',
+    reversalSkill: 'cross_cut',
+    signatureName: 'Cut the Lane / Cross-Cut',
+    signatureHint: 'Pressure Paper with Cut the Lane · Reverse Rock with Cross-Cut',
     beats: 'paper',
     losesTo: 'rock',
     colorHex: '#F43F5E',

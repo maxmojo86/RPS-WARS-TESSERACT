@@ -82,10 +82,20 @@ export function TitleOverlay({
                     Beats {FACTION_META[fm.beats].name}
                   </span>
                 </div>
-                <div className="mt-2 text-xs font-semibold text-slate-100">
-                  Signature: {fm.signatureName}
+                <div className="mt-2.5 space-y-1 text-xs">
+                  <div className="text-slate-100">
+                    <span className="text-slate-400">Pressure vs {FACTION_META[fm.beats].name}:</span>{' '}
+                    <span className="font-semibold">
+                      {f === 'rock' ? 'Shoulder Drive' : f === 'paper' ? 'Wrap' : 'Cut the Lane'}
+                    </span>
+                  </div>
+                  <div className="text-slate-100">
+                    <span className="text-slate-400">Reversal vs {FACTION_META[fm.losesTo].name}:</span>{' '}
+                    <span className="font-semibold">
+                      {f === 'rock' ? 'Brace' : f === 'paper' ? 'Fold & Wrap' : 'Cross-Cut'}
+                    </span>
+                  </div>
                 </div>
-                <p className="mt-1 text-xs text-slate-400 leading-relaxed">{fm.signatureHint}</p>
               </button>
             );
           })}

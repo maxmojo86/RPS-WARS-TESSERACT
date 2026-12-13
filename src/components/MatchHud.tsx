@@ -1,6 +1,13 @@
 import React, { useRef, useState } from 'react';
 import { Gamepad2, LogOut, Volume2, VolumeX } from 'lucide-react';
-import { FACTIONS, FACTION_META, TUNING, type FactionId } from '../game/tuning';
+import {
+  FACTIONS,
+  FACTION_META,
+  MATCHUP_SKILLS,
+  TUNING,
+  type FactionId,
+  type MatchupSkillType,
+} from '../game/tuning';
 import type { ConnectionStatus, MatchSnapshot } from '../game/types';
 import { FactionIcon } from './FactionIcon';
 
@@ -34,6 +41,23 @@ function formatClock(sec: number): string {
   return `${m}:${s < 10 ? '0' : ''}${s}`;
 }
 
+function shortSkillLabel(skill: MatchupSkillType): string {
+  switch (skill) {
+    case 'shoulder_drive':
+      return 'Drive';
+    case 'paper_wrap':
+      return 'Wrap';
+    case 'cut_lane':
+      return 'Cut';
+    case 'brace':
+      return 'Brace';
+    case 'fold_wrap':
+      return 'Fold';
+    case 'cross_cut':
+      return 'X-Cut';
+  }
+}
+
 export function MatchHud({
   snapshot,
   localFaction,
@@ -54,11 +78,23 @@ export function MatchHud({
   const hasBall = Boolean(selected && snapshot.ball.carrierId === selected.id);
   const meta = FACTION_META[localFaction];
 
+  const lockedTarget =
+    !hasBall && manager.lockedTargetId
+      ? snapshot.athletes.find((a) => a.id === manager.lockedTargetId) ?? null
+      : null;
+  const lockedSkill = !hasBall ? manager.lockedSkill : null;
+  const lockedSkillMeta = lockedSkill ? MATCHUP_SKILLS[lockedSkill] : null;
+  const lockedTargetMeta = lockedTarget ? FACTION_META[lockedTarget.faction] : null;
+
+  const isCharging = Boolean(selected && !hasBall && selected.chargingHoldSec > 0.01);
   const chargePct =
-    selected && !hasBall
+    selected && !hasBall && lockedSkill
       ? Math.min(1, selected.chargingHoldSec / TUNING.SIGNATURE_HOLD_MIN)
       : 0;
-  const sigReady = Boolean(selected && !hasBall && selected.chargeReady);
+  const sigReady = Boolean(selected && !hasBall && selected.chargeReady && lockedSkill);
+  const isCancelledCue = Boolean(
+    selected && !hasBall && (manager.chargeCancelled || selected.chargeCancelledTimer > 0),
+  );
   const isRecovering = Boolean(selected && selected.actionPhase === 'recovery');
 
   // Independent multi-touch pointer tracking for simultaneous movement + action
@@ -122,11 +158,13 @@ export function MatchHud({
     touchCallbacks.onAction2Change(false);
   };
 
+  const pressureMeta = MATCHUP_SKILLS[meta.pressureSkill];
+  const reversalMeta = MATCHUP_SKILLS[meta.reversalSkill];
+
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3 sm:p-4">
       {/* TOP BAR: Broadcast Scoreboard & Utility Controls */}
       <div className="flex items-start justify-between gap-3">
-        {/* Left: Compact Match Mode & Real Online Status */}
         <div className="pointer-events-auto flex items-center gap-2 bg-[#0b1017]/90 border border-slate-700/70 rounded-lg px-3 py-1.5 text-xs text-slate-300">
           <span
             className="inline-flex items-center gap-1.5 font-semibold"
@@ -162,7 +200,7 @@ export function MatchHud({
           )}
         </div>
 
-        {/* Center: Clean Broadcast Scoreboard */}
+        {/* Center: Broadcast Scoreboard */}
         <div className="bg-[#0b1017]/92 border border-slate-700/80 rounded-lg px-4 py-1.5 flex items-center gap-4 sm:gap-5 shadow-lg">
           {FACTIONS.map((f) => {
             const fm = FACTION_META[f];
@@ -204,7 +242,7 @@ export function MatchHud({
           </div>
         </div>
 
-        {/* Right: Audio Mute, Touch Pad Toggle, Exit */}
+        {/* Right: Audio Mute, Touch Pad Toggle, Menu */}
         <div className="pointer-events-auto flex items-center gap-1.5">
           <button
             type="button"
@@ -242,7 +280,7 @@ export function MatchHud({
         </div>
       </div>
 
-      {/* STADIUM ANNOUNCEMENT CAPTION & LIVE CONTEXT READOUT */}
+      {/* STADIUM ANNOUNCEMENT CAPTION & LIVE LOCKED TARGET CUE */}
       <div className="flex flex-col items-center gap-2 mt-2">
         {caption && (
           <div
@@ -267,9 +305,9 @@ export function MatchHud({
         )}
       </div>
 
-      {/* BOTTOM HUD: Context Labels & Simultaneous Multi-Touch Controls */}
+      {/* BOTTOM HUD: Context Labels, Locked Matchup Skill Cue & Simultaneous Multi-Touch Controls */}
       <div className="flex items-end justify-between gap-4 mt-auto">
-        {/* Left: Touch Stick (when enabled) OR Compact Context Readout */}
+        {/* Left: Touch Stick (when enabled) OR Compact Keyboard Reference */}
         {showTouchControls ? (
           <div
             ref={stickBaseRef}
@@ -291,7 +329,7 @@ export function MatchHud({
             />
           </div>
         ) : (
-          <div className="bg-[#0b1017]/88 border border-slate-700/75 rounded-lg px-3.5 py-2 text-xs text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="bg-[#0b1017]/90 border border-slate-700/75 rounded-lg px-3.5 py-2 text-xs text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1">
             <span>
               <strong className="text-white font-mono-tabular">WASD / Arrows</strong> Move &amp; Aim
             </span>
@@ -306,9 +344,11 @@ export function MatchHud({
               <span style={{ color: hasBall ? '#fbbf24' : sigReady ? '#ffffff' : '#e2e8f0' }}>
                 {hasBall
                   ? 'Shoot'
-                  : sigReady
-                    ? `Release: ${meta.signatureName}`
-                    : `Tap Clash · Hold ${meta.signatureName}`}
+                  : lockedSkillMeta
+                    ? sigReady
+                      ? `Release: ${lockedSkillMeta.name}`
+                      : `Charging ${lockedSkillMeta.name}`
+                    : 'Tap Clash · Hold Skill'}
               </span>
             </span>
             <span>
@@ -317,25 +357,47 @@ export function MatchHud({
           </div>
         )}
 
-        {/* Center Status Strip (Aimed Goal + Signature Ready Cue) */}
-        <div className="hidden sm:flex flex-col items-center gap-1.5 pb-1">
-          {sigReady && (
-            <div
-              className="px-3.5 py-1 rounded-md font-display text-sm font-bold tracking-wide text-slate-950"
-              style={{ backgroundColor: meta.accentHex }}
-            >
-              {meta.signatureName} Ready — Release K
+        {/* Center Status Strip: Live Locked Rival & Skill (works on BOTH keyboard & touch!) */}
+        <div className="flex flex-col items-center gap-1.5 pb-1 max-w-md">
+          {isCancelledCue ? (
+            <div className="px-3.5 py-1 rounded-md bg-slate-900/95 border border-slate-500 font-display text-xs sm:text-sm font-bold tracking-wide text-slate-200 whitespace-nowrap">
+              {manager.chargeCancelReason === 'Target lost'
+                ? 'Target Lost — Skill Cancelled'
+                : 'No Eligible Rival — Skill Cancelled'}
             </div>
-          )}
+          ) : (isCharging || sigReady) && lockedSkillMeta && lockedTargetMeta ? (
+            <div
+              className="px-3.5 py-1.5 rounded-md border flex items-center gap-2 text-xs sm:text-sm font-display font-bold tracking-wide shadow-lg whitespace-nowrap"
+              style={{
+                backgroundColor: sigReady ? meta.accentHex : 'rgba(11, 16, 23, 0.94)',
+                borderColor: sigReady ? '#ffffff' : lockedTargetMeta.colorHex,
+                color: sigReady ? '#0b1017' : '#ffffff',
+              }}
+            >
+              <span style={{ color: sigReady ? '#0b1017' : lockedTargetMeta.colorHex }}>
+                Target: {lockedTargetMeta.name}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{lockedSkillMeta.name}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-[11px] font-sans font-semibold opacity-85">
+                {sigReady
+                  ? 'Ready — Release'
+                  : lockedSkillMeta.category === 'pressure'
+                    ? 'Pressure'
+                    : 'Reversal'}
+              </span>
+            </div>
+          ) : null}
+
           {isRecovering && (
             <div className="px-3 py-0.5 rounded bg-[#0b1017]/90 border border-slate-600 text-xs text-slate-300">
               Recovering
             </div>
           )}
-          <div className="bg-[#0b1017]/88 border border-slate-700/70 rounded-md px-3 py-1 text-xs text-slate-300 flex items-center gap-2.5">
-            <span>
-              {hasBall ? 'In Possession' : 'Off Ball'}
-            </span>
+
+          <div className="hidden sm:flex bg-[#0b1017]/88 border border-slate-700/70 rounded-md px-3 py-1 text-xs text-slate-300 items-center gap-2.5 whitespace-nowrap">
+            <span>{hasBall ? 'In Possession' : 'Off Ball'}</span>
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
@@ -348,16 +410,18 @@ export function MatchHud({
               </span>
             ) : (
               <span className="text-slate-400">
-                {meta.signatureName}: {meta.signatureHint}
+                vs {FACTION_META[pressureMeta.target].name}:{' '}
+                <strong className="text-slate-200">{pressureMeta.name}</strong> · vs{' '}
+                {FACTION_META[reversalMeta.target].name}:{' '}
+                <strong className="text-slate-200">{reversalMeta.name}</strong>
               </span>
             )}
           </div>
         </div>
 
-        {/* Right: Touch Action Buttons (Pass/Poke, Shoot/Clash, smaller Switch) */}
+        {/* Right: Touch Action Buttons OR Desktop Dynamic Action Strip */}
         {showTouchControls ? (
           <div className="pointer-events-auto flex items-end gap-2.5 touch-none">
-            {/* Smaller Switch Button */}
             <button
               type="button"
               onPointerDown={(e) => {
@@ -370,7 +434,6 @@ export function MatchHud({
               <span>Switch</span>
             </button>
 
-            {/* First Touch Button: Pass / Poke */}
             <button
               type="button"
               onPointerDown={(e) => {
@@ -384,7 +447,6 @@ export function MatchHud({
               <span className="text-[10px] font-mono-tabular text-slate-400">J</span>
             </button>
 
-            {/* Second Touch Button: Shoot / Clash (Hold for Signature) */}
             <button
               type="button"
               onPointerDown={handleAction2Down}
@@ -401,14 +463,20 @@ export function MatchHud({
                 color: sigReady ? '#0b1017' : '#ffffff',
                 transform: action2PressedUi ? 'scale(0.95)' : 'scale(1)',
               }}
-              aria-label={hasBall ? 'Shoot' : 'Clash or Signature'}
+              aria-label={hasBall ? 'Shoot' : lockedSkillMeta ? lockedSkillMeta.name : 'Clash'}
             >
-              <span>{hasBall ? 'Shoot' : sigReady ? meta.signatureName.split(' ')[0] : 'Clash'}</span>
+              <span>
+                {hasBall
+                  ? 'Shoot'
+                  : lockedSkill
+                    ? shortSkillLabel(lockedSkill)
+                    : 'Clash'}
+              </span>
               <span
                 className="text-[10px] font-mono-tabular"
                 style={{ color: sigReady ? '#0b1017' : '#cbd5e1' }}
               >
-                {hasBall ? 'K' : sigReady ? 'Release' : 'Hold: Sig'}
+                {hasBall ? 'K' : sigReady ? 'Release' : lockedTargetMeta ? `vs ${lockedTargetMeta.name}` : 'Hold: Skill'}
               </span>
               {!hasBall && chargePct > 0.05 && (
                 <svg
@@ -429,8 +497,7 @@ export function MatchHud({
             </button>
           </div>
         ) : (
-          /* Desktop compact live action indicator mirroring possession state */
-          <div className="bg-[#0b1017]/88 border border-slate-700/75 rounded-lg px-3.5 py-2 flex items-center gap-3 text-xs">
+          <div className="bg-[#0b1017]/90 border border-slate-700/75 rounded-lg px-3.5 py-2 flex items-center gap-3 text-xs">
             <div className="flex flex-col items-center min-w-[44px]">
               <span className="font-mono-tabular text-[10px] text-slate-400">J</span>
               <span className="font-display font-bold text-sm text-white">
@@ -438,13 +505,19 @@ export function MatchHud({
               </span>
             </div>
             <div className="h-6 w-px bg-slate-700" aria-hidden="true" />
-            <div className="flex flex-col items-center min-w-[68px]">
+            <div className="flex flex-col items-center min-w-[82px]">
               <span className="font-mono-tabular text-[10px] text-slate-400">K</span>
               <span
-                className="font-display font-bold text-sm"
+                className="font-display font-bold text-sm whitespace-nowrap"
                 style={{ color: sigReady ? meta.accentHex : meta.colorHex }}
               >
-                {hasBall ? 'Shoot' : sigReady ? 'Release!' : 'Clash'}
+                {hasBall
+                  ? 'Shoot'
+                  : lockedSkillMeta
+                    ? sigReady
+                      ? `Release ${shortSkillLabel(lockedSkill!)}`
+                      : shortSkillLabel(lockedSkill!)
+                    : 'Clash'}
               </span>
             </div>
             <div className="h-6 w-px bg-slate-700" aria-hidden="true" />
