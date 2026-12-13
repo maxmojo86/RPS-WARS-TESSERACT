@@ -81,12 +81,20 @@ export interface BallState {
   lastWallHitTimer: number;
 }
 
+export type AiActionIntent =
+  | 'none'
+  | 'tap_clash'
+  | 'charge_skill'
+  | 'release_skill'
+  | 'cancel_charge';
+
 export interface ManagerInput {
   moveX: number; // screen-anchored X (-1..1)
   moveZ: number; // screen-anchored Z (-1..1)
   action1Pressed: boolean; // J: edge-triggered pass or poke
   action2Down: boolean; // K: held state (shoot w/ ball; tap=Standard Clash / hold+release=Matchup Skill)
   switchPressed: boolean; // Q: edge-triggered switch athlete
+  cancelCharge?: boolean; // clean internal cancel without triggering signature or recovery
 }
 
 export interface ManagerState {
@@ -108,6 +116,19 @@ export interface ManagerState {
   aiPassTimer: number;
   aiPendingClashDelay: number;
   aiDesiredSkill: MatchupSkillType | null;
+  aiIntent: AiActionIntent;
+  aiTargetId: string | null;
+  aiChaserId: string | null;
+  aiChaserCommitTimer: number;
+  aiCoverId: string | null;
+  aiSupportOutletId: string | null;
+  aiFarRunnerId: string | null;
+  aiAttackGoal: FactionId | null;
+  aiAttackGoalTimer: number;
+  aiDecisionTimer: number;
+  aiPossessionAge: number;
+  aiPokeCooldown: number;
+  aiClashCooldown: number;
 }
 
 export type MatchPhase = 'kickoff' | 'playing' | 'goal_celebration' | 'finished';

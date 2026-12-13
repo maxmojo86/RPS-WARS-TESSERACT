@@ -15,7 +15,7 @@ import {
   MATCHUP_SKILLS,
   TUNING,
   getMatchupSkill,
-  isPressureSkill,
+  rpsBeats,
   type FactionId,
   type MatchupSkillType,
 } from './tuning';
@@ -32,6 +32,7 @@ import type {
 
 export interface EngineOptions {
   humanFactions: FactionId[];
+  seed?: number;
 }
 
 export function createEmptyInput(): ManagerInput {
@@ -41,6 +42,7 @@ export function createEmptyInput(): ManagerInput {
     action1Pressed: false,
     action2Down: false,
     switchPressed: false,
+    cancelCharge: false,
   };
 }
 
@@ -92,13 +94,16 @@ export class MatchEngine {
   private actionSeq = 1;
   private pendingEvents: GameEvent[] = [];
   private humanFactions: Set<FactionId>;
+  private initialSeed: number;
   private prngState = 1337;
 
   constructor(options: EngineOptions) {
     this.humanFactions = new Set(options.humanFactions);
+    this.initialSeed = options.seed ?? 1337;
+    this.prngState = this.initialSeed;
     this.ball = this.createInitialBall();
     this.managers = this.createInitialManagers();
-    this.resetMatch(options.humanFactions);
+    this.resetMatch(options.humanFactions, this.initialSeed);
   }
 
   private rand(): number {
@@ -148,10 +153,23 @@ export class MatchEngine {
         chargeCancelled: false,
         chargeCancelReason: null,
         aiReactionTimer: 0,
-        aiSignatureCooldown: 1.5,
-        aiPassTimer: 0.4,
+        aiSignatureCooldown: 1.2,
+        aiPassTimer: 0.25,
         aiPendingClashDelay: -1,
         aiDesiredSkill: null,
+        aiIntent: 'none',
+        aiTargetId: null,
+        aiChaserId: `${f}_9`,
+        aiChaserCommitTimer: 0,
+        aiCoverId: null,
+        aiSupportOutletId: null,
+        aiFarRunnerId: null,
+        aiAttackGoal: null,
+        aiAttackGoalTimer: 0,
+        aiDecisionTimer: 0,
+        aiPossessionAge: 0,
+        aiPokeCooldown: 0,
+        aiClashCooldown: 0,
       };
     }
     return out;
@@ -164,10 +182,14 @@ export class MatchEngine {
     }
   }
 
-  public resetMatch(humanFactions?: FactionId[]): void {
+  public resetMatch(humanFactions?: FactionId[], seed?: number): void {
     if (humanFactions) {
       this.humanFactions = new Set(humanFactions);
     }
+    if (seed !== undefined) {
+      this.initialSeed = seed;
+    }
+    this.prngState = this.initialSeed;
     this.tick = 0;
     this.phase = 'kickoff';
     this.phaseTimer = TUNING.KICKOFF_HOLD_SEC;
@@ -350,6 +372,11 @@ export class MatchEngine {
       }
     }
 
+    // Update team-wide tactical assignments (primary contester with commit window, cover, support outlet, far runner)
+    for (const f of FACTIONS) {
+      this.updateTeamTacticalAssignments(f, dt);
+    }
+
     // Gather manager inputs (human or AI manager using the exact same input contract!)
     const activeInputs: Record<FactionId, ManagerInput> = {
       rock: createEmptyInput(),
@@ -457,6 +484,10 @@ export class MatchEngine {
     m.lockedSkill = null;
     m.chargeCancelled = false;
     m.chargeCancelReason = null;
+    if (m.aiIntent === 'charge_skill' || m.aiIntent === 'release_skill' || m.aiIntent === 'cancel_charge') {
+      m.aiIntent = 'none';
+    }
+    m.aiDesiredSkill = null;
     if (athlete) {
       athlete.chargingHoldSec = 0;
       athlete.chargeReady = false;
@@ -592,20 +623,163 @@ export class MatchEngine {
     a.facingZ = -edge.outNormalZ;
   }
 
+  private getAthleteAvailabilityPenaltySec(a: AthleteState): number {
+    if (a.knockdownTimer > 0) return a.knockdownTimer + 0.85;
+    if (a.staggerTimer > 0) return a.staggerTimer + 0.35;
+    if (a.actionPhase !== 'none') {
+      const dur = this.getPhaseDurations(a.actionType);
+      if (a.actionPhase === 'recovery') {
+        return Math.max(0.08, dur.recovery - a.actionTimer);
+      }
+      if (a.actionPhase === 'active') {
+        return Math.max(0.1, dur.active - a.actionTimer + dur.recovery * 0.75);
+      }
+      return Math.max(0.12, dur.windup - a.actionTimer + dur.active + dur.recovery * 0.75);
+    }
+    return 0;
+  }
+
+  public getRemainingActionWindow(a: AthleteState): {
+    remainingCommitted: number;
+    remainingRecovery: number;
+    totalRemaining: number;
+  } {
+    if (a.actionType === 'none' || a.actionPhase === 'none') {
+      return { remainingCommitted: 0, remainingRecovery: 0, totalRemaining: 0 };
+    }
+    const dur = this.getPhaseDurations(a.actionType);
+    if (a.actionPhase === 'windup') {
+      const remW = Math.max(0, dur.windup - a.actionTimer);
+      return {
+        remainingCommitted: remW + dur.active,
+        remainingRecovery: dur.recovery,
+        totalRemaining: remW + dur.active + dur.recovery,
+      };
+    }
+    if (a.actionPhase === 'active') {
+      const remA = Math.max(0, dur.active - a.actionTimer);
+      return {
+        remainingCommitted: remA,
+        remainingRecovery: dur.recovery,
+        totalRemaining: remA + dur.recovery,
+      };
+    }
+    const remR = Math.max(0, dur.recovery - a.actionTimer);
+    return {
+      remainingCommitted: 0,
+      remainingRecovery: remR,
+      totalRemaining: remR,
+    };
+  }
+
+  public predictLooseBallIntercept(athlete: AthleteState): {
+    x: number;
+    z: number;
+    arrivalTime: number;
+    reachable: boolean;
+  } {
+    const speed = TUNING.OUTFIELD_SPEED;
+    const availPenalty = this.getAthleteAvailabilityPenaltySec(athlete);
+    const ballSpeed = Math.hypot(this.ball.vx, this.ball.vz);
+
+    if (ballSpeed < TUNING.AI_SLOW_BALL_SPEED && this.ball.y <= TUNING.BALL_PICKUP_HEIGHT_MAX) {
+      const dist = Math.hypot(this.ball.x - athlete.x, this.ball.z - athlete.z);
+      return {
+        x: this.ball.x,
+        z: this.ball.z,
+        arrivalTime: availPenalty + dist / speed,
+        reachable: true,
+      };
+    }
+
+    const sim = {
+      x: this.ball.x,
+      y: this.ball.y,
+      z: this.ball.z,
+      vx: this.ball.vx,
+      vy: this.ball.vy,
+      vz: this.ball.vz,
+    };
+
+    const dtSim = TUNING.AI_LOOSE_BALL_SIM_STEP;
+    const steps = Math.ceil(TUNING.AI_LOOSE_BALL_HORIZON_SEC / dtSim);
+    let bestFallbackX = sim.x;
+    let bestFallbackZ = sim.z;
+    let bestFallbackTime = availPenalty + Math.hypot(sim.x - athlete.x, sim.z - athlete.z) / speed;
+    let bestMargin = Infinity;
+
+    for (let i = 1; i <= steps; i++) {
+      const t = i * dtSim;
+      sim.x += sim.vx * dtSim;
+      sim.z += sim.vz * dtSim;
+      sim.y += sim.vy * dtSim;
+
+      if (sim.y > TUNING.BALL_RADIUS) {
+        sim.vy -= TUNING.BALL_GRAVITY * dtSim;
+      }
+      if (sim.y <= TUNING.BALL_RADIUS) {
+        sim.y = TUNING.BALL_RADIUS;
+        sim.vy = sim.vy < -1.5 ? -sim.vy * TUNING.BALL_GROUND_BOUNCE : 0;
+        const drag = Math.exp(-TUNING.BALL_GROUND_FRICTION * dtSim);
+        sim.vx *= drag;
+        sim.vz *= drag;
+      } else {
+        const airDrag = Math.exp(-0.35 * dtSim);
+        sim.vx *= airDrag;
+        sim.vz *= airDrag;
+      }
+
+      const col = resolveBallPitchCollision(sim);
+      if (col.scoredGoalFaction !== null) break;
+
+      if (sim.y <= TUNING.BALL_PICKUP_HEIGHT_MAX) {
+        const dist = Math.hypot(sim.x - athlete.x, sim.z - athlete.z);
+        const effDist = Math.max(0, dist - TUNING.BALL_PICKUP_RADIUS * 0.78);
+        const athleteT = availPenalty + effDist / speed;
+        if (athleteT <= t) {
+          return {
+            x: sim.x,
+            z: sim.z,
+            arrivalTime: t,
+            reachable: true,
+          };
+        }
+        const margin = athleteT - t;
+        if (margin < bestMargin) {
+          bestMargin = margin;
+          bestFallbackX = sim.x;
+          bestFallbackZ = sim.z;
+          bestFallbackTime = athleteT;
+        }
+      }
+    }
+
+    return {
+      x: bestFallbackX,
+      z: bestFallbackZ,
+      arrivalTime: bestFallbackTime,
+      reachable: false,
+    };
+  }
+
   public findBestOutfielderForBall(faction: FactionId, excludeId: string | null): AthleteState | null {
     let best: AthleteState | null = null;
-    let bestScore = Infinity;
+    let bestTime = Infinity;
+    const isLoose = this.ball.carrierId === null;
 
     for (const a of this.athletes) {
       if (a.faction !== faction || a.role === 'gk' || a.benchedTimer > 0) continue;
       if (excludeId && a.id === excludeId) continue;
 
-      const dist = Math.hypot(a.x - this.ball.x, a.z - this.ball.z);
-      const statusPenalty =
-        a.knockdownTimer > 0 ? 18 : a.actionPhase === 'recovery' ? 4 : 0;
-      const score = dist + statusPenalty;
-      if (score < bestScore) {
-        bestScore = score;
+      let arrivalTime: number;
+      if (isLoose) {
+        arrivalTime = this.predictLooseBallIntercept(a).arrivalTime;
+      } else {
+        const dist = Math.hypot(a.x - this.ball.x, a.z - this.ball.z);
+        arrivalTime = this.getAthleteAvailabilityPenaltySec(a) + dist / TUNING.OUTFIELD_SPEED;
+      }
+      if (arrivalTime < bestTime) {
+        bestTime = arrivalTime;
         best = a;
       }
     }
@@ -671,6 +845,11 @@ export class MatchEngine {
         this.executeShoot(sel, m.aimX, m.aimZ);
       }
     } else {
+      // Explicit clean charge cancel (used by bots abandoning a skill charge without firing or entering recovery)
+      if (input.cancelCharge && (m.holdStartedWithoutBall || sel.chargingHoldSec > 0)) {
+        this.clearManagerCharge(m, sel);
+      }
+
       if (action2JustPressed) {
         m.holdDuration = 0;
         m.holdStartedWithoutBall = true;
@@ -866,9 +1045,17 @@ export class MatchEngine {
     }
   }
 
-  public executePass(carrier: AthleteState, aimX: number, aimZ: number): void {
-    if (this.ball.carrierId !== carrier.id) return;
-
+  public computePassPlan(
+    carrier: AthleteState,
+    aimX: number,
+    aimZ: number,
+  ): {
+    targetMate: AthleteState | null;
+    dirX: number;
+    dirZ: number;
+    spawnX: number;
+    spawnZ: number;
+  } {
     const len = Math.hypot(aimX, aimZ) || 1;
     let dirX = aimX / len;
     let dirZ = aimZ / len;
@@ -912,6 +1099,16 @@ export class MatchEngine {
       dirZ = dz / dLen;
     }
 
+    const spawnX = carrier.x + dirX * (TUNING.BALL_DRIBBLE_OFFSET + 0.35);
+    const spawnZ = carrier.z + dirZ * (TUNING.BALL_DRIBBLE_OFFSET + 0.35);
+    return { targetMate, dirX, dirZ, spawnX, spawnZ };
+  }
+
+  public executePass(carrier: AthleteState, aimX: number, aimZ: number): void {
+    if (this.ball.carrierId !== carrier.id) return;
+
+    const { targetMate, dirX, dirZ, spawnX, spawnZ } = this.computePassPlan(carrier, aimX, aimZ);
+
     this.ball.carrierId = null;
     this.ball.lastTouchFaction = carrier.faction;
     this.ball.lastTouchAthleteId = carrier.id;
@@ -922,8 +1119,8 @@ export class MatchEngine {
     this.ball.livePassOriginFaction = carrier.faction;
     this.ball.livePassOriginAthleteId = carrier.id;
 
-    this.ball.x = carrier.x + dirX * (TUNING.BALL_DRIBBLE_OFFSET + 0.35);
-    this.ball.z = carrier.z + dirZ * (TUNING.BALL_DRIBBLE_OFFSET + 0.35);
+    this.ball.x = spawnX;
+    this.ball.z = spawnZ;
     this.ball.prevX = this.ball.x;
     this.ball.prevZ = this.ball.z;
     this.ball.y = TUNING.BALL_RADIUS;
@@ -946,9 +1143,11 @@ export class MatchEngine {
     });
   }
 
-  public executeShoot(carrier: AthleteState, aimX: number, aimZ: number): void {
-    if (this.ball.carrierId !== carrier.id) return;
-
+  public computeAssistedShotDir(
+    carrier: AthleteState,
+    aimX: number,
+    aimZ: number,
+  ): { dirX: number; dirZ: number; spawnX: number; spawnZ: number } {
     const len = Math.hypot(aimX, aimZ) || 1;
     let dirX = aimX / len;
     let dirZ = aimZ / len;
@@ -978,6 +1177,16 @@ export class MatchEngine {
       dirZ = bz / bLen;
     }
 
+    const spawnX = carrier.x + dirX * (TUNING.BALL_DRIBBLE_OFFSET + 0.45);
+    const spawnZ = carrier.z + dirZ * (TUNING.BALL_DRIBBLE_OFFSET + 0.45);
+    return { dirX, dirZ, spawnX, spawnZ };
+  }
+
+  public executeShoot(carrier: AthleteState, aimX: number, aimZ: number): void {
+    if (this.ball.carrierId !== carrier.id) return;
+
+    const { dirX, dirZ, spawnX, spawnZ } = this.computeAssistedShotDir(carrier, aimX, aimZ);
+
     this.ball.carrierId = null;
     this.ball.lastTouchFaction = carrier.faction;
     this.ball.lastTouchAthleteId = carrier.id;
@@ -988,8 +1197,8 @@ export class MatchEngine {
     this.ball.livePassOriginFaction = null;
     this.ball.livePassOriginAthleteId = null;
 
-    this.ball.x = carrier.x + dirX * (TUNING.BALL_DRIBBLE_OFFSET + 0.45);
-    this.ball.z = carrier.z + dirZ * (TUNING.BALL_DRIBBLE_OFFSET + 0.45);
+    this.ball.x = spawnX;
+    this.ball.z = spawnZ;
     this.ball.prevX = this.ball.x;
     this.ball.prevZ = this.ball.z;
     this.ball.y = TUNING.BALL_RADIUS + 0.15;
@@ -1315,76 +1524,414 @@ export class MatchEngine {
     gk.stridePhase += Math.hypot(gk.vx, gk.vz) * dt * 1.05;
   }
 
+  private updateTeamTacticalAssignments(faction: FactionId, dt: number): void {
+    const m = this.managers[faction];
+    m.aiChaserCommitTimer = Math.max(0, m.aiChaserCommitTimer - dt);
+    m.aiAttackGoalTimer = Math.max(0, m.aiAttackGoalTimer - dt);
+    m.aiDecisionTimer = Math.max(0, m.aiDecisionTimer - dt);
+    m.aiPokeCooldown = Math.max(0, m.aiPokeCooldown - dt);
+    m.aiClashCooldown = Math.max(0, m.aiClashCooldown - dt);
+
+    const carrier = this.ball.carrierId ? this.athletesById.get(this.ball.carrierId) ?? null : null;
+    const myTeamHasBall = carrier?.faction === faction;
+
+    if (myTeamHasBall && carrier && carrier.id === m.selectedAthleteId) {
+      m.aiPossessionAge += dt;
+    } else {
+      m.aiPossessionAge = 0;
+    }
+
+    const outfielders = this.athletes.filter(
+      (a) => a.faction === faction && a.role !== 'gk' && a.benchedTimer <= 0,
+    );
+    if (outfielders.length === 0) {
+      m.aiChaserId = null;
+      m.aiCoverId = null;
+      m.aiSupportOutletId = null;
+      m.aiFarRunnerId = null;
+      return;
+    }
+
+    const isLoose = carrier === null;
+
+    // 1. Primary ball contester (`aiChaserId`) with short commitment window so teammates don't thrash
+    if (myTeamHasBall && carrier && carrier.role !== 'gk') {
+      m.aiChaserId = carrier.id;
+      m.aiChaserCommitTimer = TUNING.AI_CHASER_COMMIT_SEC;
+    } else {
+      const arrivalTimes = new Map<string, number>();
+      let bestCandidate: AthleteState | null = null;
+      let bestTime = Infinity;
+
+      for (const a of outfielders) {
+        let t: number;
+        if (isLoose) {
+          t = this.predictLooseBallIntercept(a).arrivalTime;
+        } else if (carrier) {
+          const d = Math.hypot(carrier.x - a.x, carrier.z - a.z);
+          t = this.getAthleteAvailabilityPenaltySec(a) + d / TUNING.OUTFIELD_SPEED;
+        } else {
+          const d = Math.hypot(this.ball.x - a.x, this.ball.z - a.z);
+          t = this.getAthleteAvailabilityPenaltySec(a) + d / TUNING.OUTFIELD_SPEED;
+        }
+        // Slight preference for mids/fwds over deep defenders when arrival times are close
+        const roleBias = a.role === 'def' ? 0.14 : 0;
+        const scoreTime = t + roleBias;
+        arrivalTimes.set(a.id, scoreTime);
+        if (scoreTime < bestTime) {
+          bestTime = scoreTime;
+          bestCandidate = a;
+        }
+      }
+
+      const currentChaser = m.aiChaserId ? this.athletesById.get(m.aiChaserId) ?? null : null;
+      const currentValid =
+        currentChaser !== null &&
+        currentChaser.faction === faction &&
+        currentChaser.role !== 'gk' &&
+        currentChaser.benchedTimer <= 0 &&
+        currentChaser.knockdownTimer <= 0;
+
+      if (currentValid && m.aiChaserCommitTimer > 0 && bestCandidate) {
+        const curTime = arrivalTimes.get(currentChaser.id) ?? Infinity;
+        if (bestTime + TUNING.AI_CHASER_HYSTERESIS_SEC < curTime) {
+          m.aiChaserId = bestCandidate.id;
+          m.aiChaserCommitTimer = TUNING.AI_CHASER_COMMIT_SEC;
+        }
+      } else if (bestCandidate) {
+        m.aiChaserId = bestCandidate.id;
+        m.aiChaserCommitTimer = TUNING.AI_CHASER_COMMIT_SEC;
+      }
+    }
+
+    // 2. Support / Cover / Far-Runner assignments
+    const nonChasers = outfielders.filter((a) => a.id !== m.aiChaserId);
+    if (myTeamHasBall && carrier) {
+      m.aiCoverId = null;
+
+      // Nearest non-def supporting teammate becomes active support outlet (moves out of blocked lanes)
+      let bestOutlet: AthleteState | null = null;
+      let bestOutletDist = Infinity;
+      for (const a of nonChasers) {
+        const d = Math.hypot(a.x - carrier.x, a.z - carrier.z);
+        const rolePen = a.role === 'def' ? 6 : 0;
+        if (d + rolePen < bestOutletDist) {
+          bestOutletDist = d + rolePen;
+          bestOutlet = a;
+        }
+      }
+      m.aiSupportOutletId = bestOutlet ? bestOutlet.id : null;
+
+      // One forward/mid threatens the FAR rival goal without pulling the whole squad forward
+      const primaryGoal = m.aiAttackGoal ?? this.pickBestAttackGoal(faction, carrier.x, carrier.z);
+      const farGoal = FACTIONS.find((f) => f !== faction && f !== primaryGoal) ?? primaryGoal;
+      const farGoalPos = getGoalCenter(farGoal);
+
+      let bestFar: AthleteState | null = null;
+      let bestFarScore = Infinity;
+      for (const a of nonChasers) {
+        if (a.id === m.aiSupportOutletId || a.role === 'def') continue;
+        const dFar = Math.hypot(a.x - farGoalPos.x, a.z - farGoalPos.z);
+        if (dFar < bestFarScore) {
+          bestFarScore = dFar;
+          bestFar = a;
+        }
+      }
+      m.aiFarRunnerId = bestFar ? bestFar.id : null;
+    } else {
+      m.aiSupportOutletId = null;
+      m.aiFarRunnerId = null;
+
+      // Secondary athlete (`aiCoverId`): nearby passing lane on loose ball, or likely outlet cover on defense
+      let bestCover: AthleteState | null = null;
+      let bestCoverScore = Infinity;
+      for (const a of nonChasers) {
+        if (a.role === 'def') continue;
+        const d = Math.hypot(a.x - this.ball.x, a.z - this.ball.z);
+        const pen = this.getAthleteAvailabilityPenaltySec(a) * 10;
+        if (d + pen < bestCoverScore) {
+          bestCoverScore = d + pen;
+          bestCover = a;
+        }
+      }
+      m.aiCoverId = bestCover ? bestCover.id : null;
+    }
+  }
+
+  private getGoalSideDefendTarget(a: AthleteState, playX: number, playZ: number): { x: number; z: number } {
+    const edge = getGoalEdge(a.faction);
+    const inX = -edge.outNormalX;
+    const inZ = -edge.outNormalZ;
+    const myGoal = getGoalCenter(a.faction);
+
+    // Lateral spread by squadIndex (defenders are squadIndex 1, 2, 3)
+    const slotLat = (a.squadIndex - 2) * 5.6;
+    const toPlayX = playX - myGoal.x;
+    const toPlayZ = playZ - myGoal.z;
+    const distPlay = Math.hypot(toPlayX, toPlayZ) || 1;
+    const depthFromGoal = Math.max(6.2, Math.min(13.5, distPlay * 0.42));
+
+    const goalSideX = myGoal.x + (toPlayX / distPlay) * depthFromGoal + edge.tangentX * slotLat * 0.55;
+    const goalSideZ = myGoal.z + (toPlayZ / distPlay) * depthFromGoal + edge.tangentZ * slotLat * 0.55;
+
+    // Blend slightly with home anchor to preserve defensive shape across the goal mouth
+    const baseAnchorX = myGoal.x + inX * 8.2 + edge.tangentX * slotLat;
+    const baseAnchorZ = myGoal.z + inZ * 8.2 + edge.tangentZ * slotLat;
+    return {
+      x: goalSideX * 0.72 + baseAnchorX * 0.28,
+      z: goalSideZ * 0.72 + baseAnchorZ * 0.28,
+    };
+  }
+
+  private isSegmentBlockedByRival(
+    faction: FactionId,
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number,
+    ballSpeed: number,
+    interceptMargin: number,
+  ): boolean {
+    const abx = bx - ax;
+    const abz = bz - az;
+    const segLen = Math.hypot(abx, abz);
+    if (segLen < 0.5) return false;
+    const dirX = abx / segLen;
+    const dirZ = abz / segLen;
+
+    for (const rival of this.athletes) {
+      if (rival.faction === faction || rival.benchedTimer > 0 || rival.knockdownTimer > 0) {
+        continue;
+      }
+      const rx = rival.x - ax;
+      const rz = rival.z - az;
+      const along = rx * dirX + rz * dirZ;
+      if (along < 0.6 || along > segLen + 1.2) continue;
+
+      const clampedAlong = Math.max(0.6, Math.min(segLen, along));
+      const cx = ax + dirX * clampedAlong;
+      const cz = az + dirZ * clampedAlong;
+      const perpDist = Math.hypot(rival.x - cx, rival.z - cz);
+
+      const tBall = clampedAlong / (ballSpeed * 0.90);
+      const reach = TUNING.BALL_PICKUP_RADIUS + 0.48;
+      const tRival = Math.max(0, (perpDist - reach) / TUNING.OUTFIELD_SPEED);
+      if (tRival <= tBall + interceptMargin) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private computeOpenSupportOutletSpot(
+    outlet: AthleteState,
+    carrier: AthleteState,
+    targetGoal: FactionId,
+  ): { x: number; z: number } {
+    const goalPos = getGoalCenter(targetGoal);
+    const gx = goalPos.x - carrier.x;
+    const gz = goalPos.z - carrier.z;
+    const gLen = Math.hypot(gx, gz) || 1;
+    const fx = gx / gLen;
+    const fz = gz / gLen;
+    const px = -fz;
+    const pz = fx;
+
+    const candidates: Array<{ x: number; z: number; bias: number }> = [
+      { x: carrier.x + fx * 10.5 + px * 7.5, z: carrier.z + fz * 10.5 + pz * 7.5, bias: 1.0 },
+      { x: carrier.x + fx * 10.5 - px * 7.5, z: carrier.z + fz * 10.5 - pz * 7.5, bias: 1.0 },
+      { x: carrier.x + fx * 6.5 + px * 9.5, z: carrier.z + fz * 6.5 + pz * 9.5, bias: 0.78 },
+      { x: carrier.x + fx * 6.5 - px * 9.5, z: carrier.z + fz * 6.5 - pz * 9.5, bias: 0.78 },
+      { x: carrier.x - fx * 4.5 + px * 9.0, z: carrier.z - fz * 4.5 + pz * 9.0, bias: 0.45 },
+      { x: carrier.x - fx * 4.5 - px * 9.0, z: carrier.z - fz * 4.5 - pz * 9.0, bias: 0.45 },
+    ];
+
+    let bestX = outlet.homeX;
+    let bestZ = outlet.homeZ;
+    let bestScore = -Infinity;
+
+    for (const cand of candidates) {
+      const c = clampInsideHexPitch(cand.x, cand.z, TUNING.ATHLETE_RADIUS + 3.0);
+      const blocked = this.isSegmentBlockedByRival(
+        carrier.faction,
+        carrier.x,
+        carrier.z,
+        c.x,
+        c.z,
+        TUNING.PASS_SPEED,
+        TUNING.AI_PASS_INTERCEPT_MARGIN,
+      );
+      let nearestRivalD = 18;
+      for (const r of this.athletes) {
+        if (r.faction === carrier.faction || r.benchedTimer > 0 || r.knockdownTimer > 0) continue;
+        const d = Math.hypot(r.x - c.x, r.z - c.z);
+        if (d < nearestRivalD) nearestRivalD = d;
+      }
+      const moveDist = Math.hypot(c.x - outlet.x, c.z - outlet.z);
+      const score = (blocked ? -4.5 : 3.2) + cand.bias + Math.min(nearestRivalD, 11) * 0.28 - moveDist * 0.10;
+      if (score > bestScore) {
+        bestScore = score;
+        bestX = c.x;
+        bestZ = c.z;
+      }
+    }
+    return { x: bestX, z: bestZ };
+  }
+
+  private findRivalLikelyOutlet(rivalCarrier: AthleteState): AthleteState | null {
+    const rivalGoalTarget = this.pickBestAttackGoal(rivalCarrier.faction, rivalCarrier.x, rivalCarrier.z);
+    const goalPos = getGoalCenter(rivalGoalTarget);
+    let best: AthleteState | null = null;
+    let bestScore = -Infinity;
+    for (const mate of this.athletes) {
+      if (
+        mate.faction !== rivalCarrier.faction ||
+        mate.id === rivalCarrier.id ||
+        mate.role === 'gk' ||
+        mate.benchedTimer > 0 ||
+        mate.knockdownTimer > 0
+      ) {
+        continue;
+      }
+      const d = Math.hypot(mate.x - rivalCarrier.x, mate.z - rivalCarrier.z);
+      if (d < 5 || d > 24) continue;
+      const dGoal = Math.hypot(mate.x - goalPos.x, mate.z - goalPos.z);
+      const score = -dGoal * 0.8 - d * 0.25;
+      if (score > bestScore) {
+        bestScore = score;
+        best = mate;
+      }
+    }
+    return best;
+  }
+
   private updateTeammateAI(a: AthleteState, dt: number): void {
     const busy = this.advanceAthleteActionAndStatus(a, dt);
     if (busy) return;
 
+    const m = this.managers[a.faction];
     const carrier = this.ball.carrierId ? this.athletesById.get(this.ball.carrierId) ?? null : null;
     const myTeamHasBall = carrier?.faction === a.faction;
-    const myGoal = getGoalCenter(a.faction);
+    const isLoose = carrier === null;
 
     let targetX = a.homeX;
     let targetZ = a.homeZ;
+    let sprintFull = false;
 
-    if (this.ball.passTargetId === a.id && !this.ball.carrierId) {
-      targetX = this.ball.x + this.ball.vx * 0.22;
-      targetZ = this.ball.z + this.ball.vz * 0.22;
+    if (this.ball.passTargetId === a.id && isLoose) {
+      const intercept = this.predictLooseBallIntercept(a);
+      targetX = intercept.x;
+      targetZ = intercept.z;
+      sprintFull = true;
+    } else if (isLoose) {
+      const intercept = this.predictLooseBallIntercept(a);
+      if (a.id === m.aiChaserId) {
+        // Primary contester goes straight for reachable loose-ball intercept point
+        targetX = intercept.x;
+        targetZ = intercept.z;
+        sprintFull = true;
+      } else if (a.id === m.aiCoverId) {
+        // Second athlete moves into a nearby passing lane ready for immediate outlet once ball is won
+        const openGoal = getGoalCenter(this.pickBestAttackGoal(a.faction, intercept.x, intercept.z));
+        const gx = openGoal.x - intercept.x;
+        const gz = openGoal.z - intercept.z;
+        const gLen = Math.hypot(gx, gz) || 1;
+        const side = a.squadIndex % 2 === 0 ? 1 : -1;
+        targetX = intercept.x + (gx / gLen) * 6.5 + (-gz / gLen) * side * 7.2;
+        targetZ = intercept.z + (gz / gLen) * 6.5 + (gx / gLen) * side * 7.2;
+      } else if (a.role === 'def') {
+        // Defenders always stay between play and their own goal
+        const defPos = this.getGoalSideDefendTarget(a, intercept.x, intercept.z);
+        targetX = defPos.x;
+        targetZ = defPos.z;
+      } else {
+        targetX = a.homeX * 0.62 + intercept.x * 0.38;
+        targetZ = a.homeZ * 0.62 + intercept.z * 0.38;
+      }
     } else if (myTeamHasBall && carrier) {
-      const bestRivalGoal = this.pickBestAttackGoal(a.faction, carrier.x, carrier.z);
-      const goalPos = getGoalCenter(bestRivalGoal);
+      const primaryGoal = m.aiAttackGoal ?? this.pickBestAttackGoal(a.faction, carrier.x, carrier.z);
+      const farGoal = FACTIONS.find((f) => f !== a.faction && f !== primaryGoal) ?? primaryGoal;
 
-      if (a.role === 'fwd') {
-        const lateralSpread = (a.squadIndex - 9) * 7.2;
+      if (a.id === m.aiSupportOutletId) {
+        // Nearest supporting teammate actively moves out of blocked lanes to offer an open outlet
+        const spot = this.computeOpenSupportOutletSpot(a, carrier, primaryGoal);
+        targetX = spot.x;
+        targetZ = spot.z;
+      } else if (a.id === m.aiFarRunnerId) {
+        // One runner threatens the far rival goal without pulling the whole squad forward
+        const farPos = getGoalCenter(farGoal);
+        const edge = getGoalEdge(farGoal);
+        targetX = farPos.x - edge.outNormalX * 15.5 + edge.tangentX * ((a.squadIndex % 2 === 0 ? 1 : -1) * 4.5);
+        targetZ = farPos.z - edge.outNormalZ * 15.5 + edge.tangentZ * ((a.squadIndex % 2 === 0 ? 1 : -1) * 4.5);
+      } else if (a.role === 'def') {
+        // Keep defenders between play and own goal so team isn't exposed to counterattack
+        const defPos = this.getGoalSideDefendTarget(a, carrier.x, carrier.z);
+        targetX = defPos.x;
+        targetZ = defPos.z;
+      } else if (a.role === 'fwd') {
+        const goalPos = getGoalCenter(primaryGoal);
+        const lateralSpread = (a.squadIndex - 9) * 7.5;
         const gx = goalPos.x - a.homeX;
         const gz = goalPos.z - a.homeZ;
         const gLen = Math.hypot(gx, gz) || 1;
-        const perpX = -gz / gLen;
-        const perpZ = gx / gLen;
-        targetX = a.homeX * 0.35 + goalPos.x * 0.55 + perpX * lateralSpread;
-        targetZ = a.homeZ * 0.35 + goalPos.z * 0.55 + perpZ * lateralSpread;
-      } else if (a.role === 'mid') {
-        targetX = a.homeX * 0.55 + this.ball.x * 0.35 + goalPos.x * 0.1;
-        targetZ = a.homeZ * 0.55 + this.ball.z * 0.35 + goalPos.z * 0.1;
+        targetX = a.homeX * 0.38 + goalPos.x * 0.52 + (-gz / gLen) * lateralSpread;
+        targetZ = a.homeZ * 0.38 + goalPos.z * 0.52 + (gx / gLen) * lateralSpread;
       } else {
-        targetX = a.homeX * 0.72 + this.ball.x * 0.28;
-        targetZ = a.homeZ * 0.72 + this.ball.z * 0.28;
+        targetX = a.homeX * 0.58 + carrier.x * 0.32 + getGoalCenter(primaryGoal).x * 0.10;
+        targetZ = a.homeZ * 0.58 + carrier.z * 0.32 + getGoalCenter(primaryGoal).z * 0.10;
       }
 
       const dCarrier = Math.hypot(targetX - carrier.x, targetZ - carrier.z);
-      if (dCarrier < 7.5 && dCarrier > 0.1) {
-        targetX += ((targetX - carrier.x) / dCarrier) * (7.5 - dCarrier);
-        targetZ += ((targetZ - carrier.z) / dCarrier) * (7.5 - dCarrier);
+      if (dCarrier < 8.0 && dCarrier > 0.1) {
+        targetX += ((targetX - carrier.x) / dCarrier) * (8.0 - dCarrier);
+        targetZ += ((targetZ - carrier.z) / dCarrier) * (8.0 - dCarrier);
       }
-    } else {
-      const distBallToMyGoal = Math.hypot(this.ball.x - myGoal.x, this.ball.z - myGoal.z);
-      if (a.role === 'def') {
-        const weight = distBallToMyGoal < 24 ? 0.45 : 0.25;
-        targetX = a.homeX * (1 - weight) + this.ball.x * weight;
-        targetZ = a.homeZ * (1 - weight) + this.ball.z * weight;
-      } else if (a.role === 'mid') {
-        targetX = a.homeX * 0.52 + this.ball.x * 0.48;
-        targetZ = a.homeZ * 0.52 + this.ball.z * 0.48;
+    } else if (carrier) {
+      // Opponent has possession
+      if (a.id === m.aiChaserId) {
+        targetX = carrier.x + carrier.vx * 0.15;
+        targetZ = carrier.z + carrier.vz * 0.15;
+        sprintFull = true;
+      } else if (a.id === m.aiCoverId) {
+        // Cover the carrier's most likely passing outlet!
+        const likelyOutlet = this.findRivalLikelyOutlet(carrier);
+        if (likelyOutlet) {
+          targetX = carrier.x * 0.42 + likelyOutlet.x * 0.58;
+          targetZ = carrier.z * 0.42 + likelyOutlet.z * 0.58;
+        } else {
+          const defPos = this.getGoalSideDefendTarget(a, carrier.x, carrier.z);
+          targetX = defPos.x * 0.5 + carrier.x * 0.5;
+          targetZ = defPos.z * 0.5 + carrier.z * 0.5;
+        }
+      } else if (a.role === 'def') {
+        const defPos = this.getGoalSideDefendTarget(a, carrier.x, carrier.z);
+        targetX = defPos.x;
+        targetZ = defPos.z;
       } else {
-        targetX = a.homeX * 0.65 + this.ball.x * 0.35;
-        targetZ = a.homeZ * 0.65 + this.ball.z * 0.35;
+        const myGoal = getGoalCenter(a.faction);
+        const threatWeight = Math.hypot(carrier.x - myGoal.x, carrier.z - myGoal.z) < 28 ? 0.42 : 0.25;
+        targetX = a.homeX * (1 - threatWeight) + carrier.x * threatWeight;
+        targetZ = a.homeZ * (1 - threatWeight) + carrier.z * threatWeight;
       }
     }
 
-    const clampedTarget = clampInsideHexPitch(targetX, targetZ, TUNING.ATHLETE_RADIUS + 2.2);
+    const clampedTarget = clampInsideHexPitch(targetX, targetZ, TUNING.ATHLETE_RADIUS + 2.0);
     const dx = clampedTarget.x - a.x;
     const dz = clampedTarget.z - a.z;
     const dist = Math.hypot(dx, dz);
-    const maxSpeed = TUNING.OUTFIELD_SPEED * TUNING.AI_OUTFIELD_SPEED_MULT;
+    const maxSpeed = sprintFull
+      ? TUNING.OUTFIELD_SPEED
+      : TUNING.OUTFIELD_SPEED * TUNING.AI_OUTFIELD_SPEED_MULT;
 
     let tvx = 0;
     let tvz = 0;
-    if (dist > 0.5) {
-      const sp = Math.min(maxSpeed, dist * 4.5);
+    if (dist > 0.35) {
+      const sp = Math.min(maxSpeed, dist * 5.2);
       tvx = (dx / dist) * sp;
       tvz = (dz / dist) * sp;
     }
 
-    const blend = 1 - Math.exp(-10 * dt);
+    const blend = 1 - Math.exp(-11 * dt);
     a.vx += (tvx - a.vx) * blend;
     a.vz += (tvz - a.vz) * blend;
     a.x += a.vx * dt;
@@ -1406,6 +1953,268 @@ export class MatchEngine {
       a.facingZ = bz / bLen;
     }
     a.stridePhase += sp * dt * 1.05;
+  }
+
+  public evaluateShotCandidates(carrier: AthleteState): {
+    best: {
+      goalFaction: FactionId;
+      rawAimX: number;
+      rawAimZ: number;
+      assistedDirX: number;
+      assistedDirZ: number;
+      score: number;
+      distToGoal: number;
+      blocked: boolean;
+    } | null;
+    byGoal: Partial<Record<FactionId, number>>;
+  } {
+    const byGoal: Partial<Record<FactionId, number>> = {};
+    let best: {
+      goalFaction: FactionId;
+      rawAimX: number;
+      rawAimZ: number;
+      assistedDirX: number;
+      assistedDirZ: number;
+      score: number;
+      distToGoal: number;
+      blocked: boolean;
+    } | null = null;
+
+    // Test center and sides of goal mouth (including wider raw offsets to account for aim-assist center blend)
+    const latOffsets = [
+      0,
+      -TUNING.GOAL_HALF_WIDTH * 0.45,
+      TUNING.GOAL_HALF_WIDTH * 0.45,
+      -TUNING.GOAL_HALF_WIDTH * 0.85,
+      TUNING.GOAL_HALF_WIDTH * 0.85,
+      -TUNING.GOAL_HALF_WIDTH * 1.25,
+      TUNING.GOAL_HALF_WIDTH * 1.25,
+    ];
+
+    for (const goalFaction of FACTIONS) {
+      if (goalFaction === carrier.faction) continue;
+      const edge = getGoalEdge(goalFaction);
+      const gk = this.athletesById.get(`${goalFaction}_0`) ?? null;
+      let bestGoalScore = -1;
+
+      for (const offset of latOffsets) {
+        const targetX = edge.midX + edge.tangentX * offset;
+        const targetZ = edge.midZ + edge.tangentZ * offset;
+        const rdx = targetX - carrier.x;
+        const rdz = targetZ - carrier.z;
+        const rLen = Math.hypot(rdx, rdz) || 1;
+        const rawAimX = rdx / rLen;
+        const rawAimZ = rdz / rLen;
+
+        // Evaluate the ACTUAL shot path executeShoot will produce (with aim assist!)
+        const shot = this.computeAssistedShotDir(carrier, rawAimX, rawAimZ);
+        const dirDotOut = shot.dirX * edge.outNormalX + shot.dirZ * edge.outNormalZ;
+        if (dirDotOut < 0.20) continue;
+
+        const curProj = shot.spawnX * edge.outNormalX + shot.spawnZ * edge.outNormalZ;
+        const distToPlane = (TUNING.HEX_APOTHEM - curProj) / dirDotOut;
+        if (distToPlane <= 0.5 || distToPlane > TUNING.AI_SHOT_MAX_RANGE) continue;
+
+        const hitX = shot.spawnX + shot.dirX * distToPlane;
+        const hitZ = shot.spawnZ + shot.dirZ * distToPlane;
+        const impactLat = (hitX - edge.midX) * edge.tangentX + (hitZ - edge.midZ) * edge.tangentZ;
+        if (Math.abs(impactLat) > TUNING.GOAL_HALF_WIDTH - TUNING.BALL_RADIUS * 0.85) {
+          continue; // Assisted shot misses goal mouth
+        }
+
+        // Check defenders from BOTH rival factions along the actual shot path
+        let blocked = false;
+        let defenderPenalty = 0;
+        for (const r of this.athletes) {
+          if (r.faction === carrier.faction || r.benchedTimer > 0 || r.knockdownTimer > 0) continue;
+          if (r.role === 'gk' && r.faction === goalFaction) continue; // evaluated separately below
+
+          const rx = r.x - shot.spawnX;
+          const rz = r.z - shot.spawnZ;
+          const along = rx * shot.dirX + rz * shot.dirZ;
+          if (along < 0.2 || along > distToPlane - 0.3) continue;
+
+          const cx = shot.spawnX + shot.dirX * along;
+          const cz = shot.spawnZ + shot.dirZ * along;
+          const perp = Math.hypot(r.x - cx, r.z - cz);
+          const tBall = along / TUNING.SHOT_SPEED;
+          const hardBlockR = along < 14 ? 1.34 : 1.16;
+          const interceptR = hardBlockR + TUNING.OUTFIELD_SPEED * tBall * 0.14;
+          if (perp <= hardBlockR) {
+            blocked = true;
+            break;
+          }
+          if (perp <= interceptR) {
+            defenderPenalty += 0.18 * (1 - (perp - hardBlockR) / Math.max(0.1, interceptR - hardBlockR));
+          }
+        }
+        if (blocked) continue;
+
+        // Evaluate goalkeeper coverage of this shot ray
+        let gkScoreBonus = 0.22;
+        if (gk && gk.benchedTimer <= 0 && gk.knockdownTimer <= 0) {
+          const rx = gk.x - shot.spawnX;
+          const rz = gk.z - shot.spawnZ;
+          const along = Math.max(0.5, Math.min(distToPlane, rx * shot.dirX + rz * shot.dirZ));
+          const cx = shot.spawnX + shot.dirX * along;
+          const cz = shot.spawnZ + shot.dirZ * along;
+          const gkPerp = Math.hypot(gk.x - cx, gk.z - cz);
+          const tBallToGk = along / TUNING.SHOT_SPEED;
+          const gkReach = TUNING.GK_RADIUS + TUNING.BALL_RADIUS + TUNING.AI_GK_DIVE_SPEED * tBallToGk * 0.45;
+          if (gkPerp < TUNING.GK_RADIUS + TUNING.BALL_RADIUS + 0.35) {
+            gkScoreBonus = -0.32; // Right into keeper's chest
+          } else if (gkPerp < gkReach) {
+            gkScoreBonus = -0.05 + 0.22 * (gkPerp / gkReach);
+          } else {
+            // Clean corner away from keeper!
+            gkScoreBonus = 0.36;
+          }
+        }
+
+        const distFactor = Math.max(0, 1 - distToPlane / TUNING.AI_SHOT_MAX_RANGE);
+        const angleFactor = Math.min(1, dirDotOut);
+        const score = 0.16 + distFactor * 0.56 + angleFactor * 0.22 + gkScoreBonus - defenderPenalty;
+
+        if (score > bestGoalScore) {
+          bestGoalScore = score;
+        }
+        if (!best || score > best.score) {
+          best = {
+            goalFaction,
+            rawAimX,
+            rawAimZ,
+            assistedDirX: shot.dirX,
+            assistedDirZ: shot.dirZ,
+            score,
+            distToGoal: distToPlane,
+            blocked: false,
+          };
+        }
+      }
+
+      byGoal[goalFaction] = bestGoalScore;
+    }
+
+    return { best, byGoal };
+  }
+
+  public evaluatePassCandidates(carrier: AthleteState): {
+    targetMate: AthleteState;
+    aimX: number;
+    aimZ: number;
+    score: number;
+    mateShotScore: number;
+    progress: number;
+  } | null {
+    const carrierNearestRival = this.findNearestRival(carrier);
+    const carrierPressure = carrierNearestRival
+      ? Math.hypot(carrierNearestRival.x - carrier.x, carrierNearestRival.z - carrier.z)
+      : 20;
+    const carrierAttackGoal =
+      this.managers[carrier.faction].aiAttackGoal ??
+      this.pickBestAttackGoal(carrier.faction, carrier.x, carrier.z);
+    const goalPos = getGoalCenter(carrierAttackGoal);
+    const carrierDistGoal = Math.hypot(goalPos.x - carrier.x, goalPos.z - carrier.z);
+
+    let best: {
+      targetMate: AthleteState;
+      aimX: number;
+      aimZ: number;
+      score: number;
+      mateShotScore: number;
+      progress: number;
+    } | null = null;
+
+    for (const mate of this.athletes) {
+      if (
+        mate.faction !== carrier.faction ||
+        mate.id === carrier.id ||
+        mate.benchedTimer > 0 ||
+        mate.knockdownTimer > 0 ||
+        mate.staggerTimer > 0
+      ) {
+        continue;
+      }
+      const dx = mate.x - carrier.x;
+      const dz = mate.z - carrier.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 4.5 || dist > 27.5) continue;
+
+      const aimX = dx / dist;
+      const aimZ = dz / dist;
+
+      // Evaluate the EXACT pass executePass will actually make!
+      const plan = this.computePassPlan(carrier, aimX, aimZ);
+      if (!plan.targetMate || plan.targetMate.id !== mate.id) continue;
+
+      const flightTime = Math.min(0.55, dist / TUNING.PASS_SPEED);
+      const recvX = mate.x + mate.vx * flightTime * 0.45;
+      const recvZ = mate.z + mate.vz * flightTime * 0.45;
+
+      // Reject passes where any rival can arrive before the ball
+      const blocked = this.isSegmentBlockedByRival(
+        carrier.faction,
+        plan.spawnX,
+        plan.spawnZ,
+        recvX,
+        recvZ,
+        TUNING.PASS_SPEED,
+        TUNING.AI_PASS_INTERCEPT_MARGIN,
+      );
+      if (blocked) continue;
+
+      // Only refuse a lane if a locked Scissors is sitting right on the pass line itself
+      if (carrier.faction === 'paper') {
+        let cutThreat = false;
+        for (const r of this.athletes) {
+          if (
+            r.faction === 'scissors' &&
+            r.benchedTimer <= 0 &&
+            r.chargeLockedTargetId === carrier.id &&
+            r.chargeLockedSkill === 'cut_lane'
+          ) {
+            const dSq = pointToSegmentDistSq(r.x, r.z, plan.spawnX, plan.spawnZ, recvX, recvZ);
+            if (dSq < 2.4 * 2.4) {
+              cutThreat = true;
+              break;
+            }
+          }
+        }
+        if (cutThreat) continue;
+      }
+
+      const mateNearestRival = this.findNearestRival(mate);
+      const mateOpenness = mateNearestRival
+        ? Math.hypot(mateNearestRival.x - mate.x, mateNearestRival.z - mate.z)
+        : 14;
+      if (mateOpenness < 2.6) continue;
+
+      const mateShot = this.evaluateShotCandidates(mate);
+      const mateShotScore = mateShot.best ? mateShot.best.score : 0;
+
+      const mateDistGoal = Math.hypot(goalPos.x - mate.x, goalPos.z - mate.z);
+      const progress = (carrierDistGoal - mateDistGoal) / 16.0; // positive = forward, negative = back/side
+      const underPressureBonus = carrierPressure < TUNING.AI_PRESSURE_RADIUS ? 0.34 : 0;
+      const gkPenalty = mate.role === 'gk' ? -0.52 : 0;
+
+      // Safe sideways/backward outlet stays positive when carrier is pressured or forward lane is clogged
+      const progressTerm =
+        progress >= 0
+          ? Math.min(0.48, progress * 0.45)
+          : carrierPressure < TUNING.AI_PRESSURE_RADIUS
+            ? Math.max(-0.12, progress * 0.14)
+            : Math.max(-0.36, progress * 0.34);
+
+      const opennessTerm = Math.min(0.38, (mateOpenness - 2.5) * 0.05);
+      const shotSetupTerm = mateShotScore > 0.32 ? mateShotScore * 0.62 : 0;
+      const score = 0.08 + progressTerm + opennessTerm + shotSetupTerm + underPressureBonus + gkPenalty;
+
+      if (!best || score > best.score) {
+        best = { targetMate: mate, aimX, aimZ, score, mateShotScore, progress };
+      }
+    }
+
+    return best;
   }
 
   private pickBestAttackGoal(myFaction: FactionId, fromX: number, fromZ: number): FactionId {
@@ -1432,35 +2241,8 @@ export class MatchEngine {
   }
 
   private findOpenTeammate(carrier: AthleteState): AthleteState | null {
-    const attackGoal = getGoalCenter(this.pickBestAttackGoal(carrier.faction, carrier.x, carrier.z));
-    const carrierDistGoal = Math.hypot(attackGoal.x - carrier.x, attackGoal.z - carrier.z);
-    let best: AthleteState | null = null;
-    let bestScore = -Infinity;
-
-    for (const mate of this.athletes) {
-      if (
-        mate.faction !== carrier.faction ||
-        mate.id === carrier.id ||
-        mate.role === 'gk' ||
-        mate.benchedTimer > 0 ||
-        mate.knockdownTimer > 0
-      ) {
-        continue;
-      }
-      const d = Math.hypot(mate.x - carrier.x, mate.z - carrier.z);
-      if (d < 6 || d > 28) continue;
-
-      const mateDistGoal = Math.hypot(attackGoal.x - mate.x, attackGoal.z - mate.z);
-      const progress = carrierDistGoal - mateDistGoal;
-      const nearestRival = this.findNearestRival(mate);
-      const openness = nearestRival ? Math.hypot(nearestRival.x - mate.x, nearestRival.z - mate.z) : 12;
-      const score = progress * 1.1 + Math.min(openness, 10) * 1.3;
-      if (score > bestScore) {
-        bestScore = score;
-        best = mate;
-      }
-    }
-    return best;
+    const pass = this.evaluatePassCandidates(carrier);
+    return pass ? pass.targetMate : null;
   }
 
   private findNearestRival(a: AthleteState): AthleteState | null {
@@ -1479,10 +2261,357 @@ export class MatchEngine {
     return best;
   }
 
+  private computeCarryDirection(
+    sel: AthleteState,
+    targetGoalFaction: FactionId,
+  ): { x: number; z: number } {
+    const goal = getGoalCenter(targetGoalFaction);
+    const gx = goal.x - sel.x;
+    const gz = goal.z - sel.z;
+    const gLen = Math.hypot(gx, gz) || 1;
+    const baseAngle = Math.atan2(gz / gLen, gx / gLen);
+
+    const offsets = [0, 0.42, -0.42, 0.85, -0.85, 1.35, -1.35];
+    let bestX = gx / gLen;
+    let bestZ = gz / gLen;
+    let bestScore = -Infinity;
+
+    for (const off of offsets) {
+      const ang = baseAngle + off;
+      const dx = Math.cos(ang);
+      const dz = Math.sin(ang);
+      const probeX = sel.x + dx * 5.2;
+      const probeZ = sel.z + dz * 5.2;
+      const clamped = clampInsideHexPitch(probeX, probeZ, TUNING.ATHLETE_RADIUS + 1.8);
+      const wallPen = Math.hypot(clamped.x - probeX, clamped.z - probeZ) * 0.9;
+
+      let rivalThreat = 0;
+      for (const r of this.athletes) {
+        if (r.faction === sel.faction || r.benchedTimer > 0 || r.knockdownTimer > 0) continue;
+        const dProbe = Math.hypot(r.x - clamped.x, r.z - clamped.z);
+        if (dProbe < 6.5) {
+          rivalThreat += (6.5 - dProbe) * 0.55;
+        }
+        const dLine = Math.sqrt(pointToSegmentDistSq(r.x, r.z, sel.x, sel.z, clamped.x, clamped.z));
+        if (dLine < 2.6) {
+          rivalThreat += (2.6 - dLine) * 1.1;
+        }
+      }
+
+      const progressBonus = Math.cos(off) * 1.8;
+      const score = progressBonus - rivalThreat - wallPen;
+      if (score > bestScore) {
+        bestScore = score;
+        bestX = dx;
+        bestZ = dz;
+      }
+    }
+    return { x: bestX, z: bestZ };
+  }
+
+  private getSkillWindup(skill: MatchupSkillType): number {
+    return this.getPhaseDurations(skill).windup;
+  }
+
   /**
-   * AI Managers use the exact same ManagerInput & matchup skill rules as humans:
-   * - Use Pressure moves against favourable matchups
-   * - Attempt Reversals in response to readable commitments (with reaction delay so humans can bait!)
+   * Evaluates whether a bot should START charging a specific matchup skill against `rival`,
+   * scoring the opening against charge time + wind-up + visible animation/movement cues.
+   */
+  private shouldStartMatchupSkill(sel: AthleteState, rival: AthleteState): MatchupSkillType | null {
+    const skill = getMatchupSkill(sel.faction, rival.faction);
+    if (!skill) return null;
+    if (!this.isTargetAvailableForLock(sel, rival, TUNING.LOCK_TARGET_MAX_DIST - 1.5)) return null;
+
+    const dx = rival.x - sel.x;
+    const dz = rival.z - sel.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const toRivalX = dx / dist;
+    const toRivalZ = dz / dist;
+    const toSelX = -toRivalX;
+    const toSelZ = -toRivalZ;
+
+    const rivalSpeed = Math.hypot(rival.vx, rival.vz);
+    const rivalVelDotToMe =
+      rivalSpeed > 0.5 ? (rival.vx / rivalSpeed) * toSelX + (rival.vz / rivalSpeed) * toSelZ : 0;
+    const rivalFaceX = rival.actionType !== 'none' ? rival.actionDirX : rival.facingX;
+    const rivalFaceZ = rival.actionType !== 'none' ? rival.actionDirZ : rival.facingZ;
+    const myFrontDotOnRival = toSelX * rivalFaceX + toSelZ * rivalFaceZ;
+
+    const timeToActive = TUNING.SIGNATURE_HOLD_MIN + this.getSkillWindup(skill);
+    const rivalWin = this.getRemainingActionWindow(rival);
+
+    switch (skill) {
+      case 'shoulder_drive': {
+        // Rock -> Scissors: Scissors committing straight into Rock's path
+        if (dist < 3.0 || dist > 11.5) return null;
+        const scissorsStraightCommit =
+          (rivalSpeed >= 3.4 && rivalVelDotToMe >= 0.45) ||
+          ((rival.actionType === 'standard_clash' || rival.actionType === 'poke') &&
+            rivalWin.remainingCommitted >= timeToActive * 0.5 &&
+            rivalFaceX * toSelX + rivalFaceZ * toSelZ >= 0.45);
+        return scissorsStraightCommit ? skill : null;
+      }
+
+      case 'brace': {
+        // Rock -> Paper: incoming frontal Paper clash (or Paper charging/closing straight head-on)
+        if (dist < 2.2 || dist > 9.0) return null;
+        const paperApproachingFrontally =
+          (rival.chargingHoldSec > 0 && rival.chargeLockedTargetId === sel.id) ||
+          (rivalSpeed >= 4.0 && rivalVelDotToMe >= 0.55 && this.ball.carrierId !== rival.id) ||
+          ((rival.actionType === 'standard_clash' || rival.actionType === 'paper_wrap') &&
+            rivalWin.remainingCommitted >= timeToActive * 0.40 &&
+            rivalFaceX * toSelX + rivalFaceZ * toSelZ >= 0.50);
+        return paperApproachingFrontally ? skill : null;
+      }
+
+      case 'paper_wrap': {
+        // Paper -> Rock: Rock exposes a planted or recovering flank
+        if (dist < 2.4 || dist > 9.0) return null;
+        const rockPlantedOrRecovering =
+          rivalSpeed <= TUNING.PAPER_PRESSURE_ROCK_PLANTED_SPEED + 0.6 ||
+          rival.actionType === 'brace' ||
+          rivalWin.totalRemaining >= timeToActive;
+        const flankReachable = myFrontDotOnRival < 0.72;
+        const nearPlay =
+          this.ball.carrierId === rival.id ||
+          Math.hypot(rival.x - this.ball.x, rival.z - this.ball.z) < 5.5;
+        return rockPlantedOrRecovering && flankReachable && nearPlay ? skill : null;
+      }
+
+      case 'fold_wrap': {
+        // Paper -> Scissors: Scissors closing in to clash so Paper can backstep-bait a specific miss
+        if (dist < 2.2 || dist > 8.0) return null;
+        const scissorsAggressive =
+          ((rival.actionType === 'standard_clash' || rival.actionType === 'cross_cut') &&
+            (rival.actionPhase === 'windup' || rival.actionPhase === 'active')) ||
+          (rivalSpeed >= 4.0 && rivalVelDotToMe >= 0.48 && this.ball.carrierId !== rival.id);
+        return scissorsAggressive ? skill : null;
+      }
+
+      case 'cut_lane': {
+        // Scissors -> Paper: Paper carries ball with a reachable teammate (or live ground pass already moving)
+        if (
+          this.ball.carrierId === null &&
+          this.ball.isGroundPass &&
+          this.ball.livePassOriginAthleteId === rival.id
+        ) {
+          // Live pass already flying: check if we can reach path after charge + windup
+          const projX = this.ball.x + this.ball.vx * timeToActive;
+          const projZ = this.ball.z + this.ball.vz * timeToActive;
+          const dIntercept = Math.hypot(projX - sel.x, projZ - sel.z);
+          if (dIntercept <= TUNING.CUT_LANE_SPEED * TUNING.CUT_LANE_ACTIVE + TUNING.CUT_LANE_INTERCEPT_RADIUS) {
+            return skill;
+          }
+          return null;
+        }
+        if (this.ball.carrierId !== rival.id) return null;
+        if (dist < 3.6 || dist > 14.5) return null;
+        const outlet = this.findRivalLikelyOutlet(rival);
+        if (!outlet) return null;
+        const laneDist = Math.sqrt(pointToSegmentDistSq(sel.x, sel.z, rival.x, rival.z, outlet.x, outlet.z));
+        return laneDist <= 8.5 ? skill : null;
+      }
+
+      case 'cross_cut': {
+        // Scissors -> Rock: committed Rock exposes a flank with enough remaining window for charge + windup
+        if (dist < 2.4 || dist > 9.5) return null;
+        const rockCommitted =
+          rival.actionType !== 'none' &&
+          rivalWin.totalRemaining >= timeToActive * 0.85;
+        const flankReachable = myFrontDotOnRival < 0.72;
+        return rockCommitted && flankReachable ? skill : null;
+      }
+    }
+  }
+
+  /**
+   * Evaluates an active AI skill charge: decides whether to keep holding, release on target,
+   * or cleanly cancel (`cancelCharge = true`, zero dash/recovery!).
+   */
+  private evaluateActiveSkillCharge(
+    sel: AthleteState,
+    m: ManagerState,
+    locked: AthleteState,
+    skill: MatchupSkillType,
+  ): { decision: 'hold' | 'release' | 'cancel'; moveX: number; moveZ: number } {
+    const ldx = locked.x - sel.x;
+    const ldz = locked.z - sel.z;
+    const lDist = Math.hypot(ldx, ldz) || 1;
+    const lx = ldx / lDist;
+    const lz = ldz / lDist;
+    const ready = m.holdDuration >= TUNING.SIGNATURE_HOLD_MIN;
+
+    const lockedSpeed = Math.hypot(locked.vx, locked.vz);
+    const lockedVelDotToMe =
+      lockedSpeed > 0.5 ? (locked.vx / lockedSpeed) * -lx + (locked.vz / lockedSpeed) * -lz : 0;
+    const lockedFaceX = locked.actionType !== 'none' ? locked.actionDirX : locked.facingX;
+    const lockedFaceZ = locked.actionType !== 'none' ? locked.actionDirZ : locked.facingZ;
+    const myFrontDotOnLocked = -lx * lockedFaceX + -lz * lockedFaceZ;
+    const lockedWin = this.getRemainingActionWindow(locked);
+
+    switch (skill) {
+      case 'shoulder_drive': {
+        const committing =
+          (lockedSpeed >= 3.2 && lockedVelDotToMe >= 0.45) ||
+          ((locked.actionType === 'standard_clash' || locked.actionType === 'poke') &&
+            (locked.actionPhase === 'windup' || locked.actionPhase === 'active'));
+        if (ready && committing && lDist <= TUNING.SHOULDER_DRIVE_REACH + 2.0) {
+          return { decision: 'release', moveX: lx, moveZ: lz };
+        }
+        if (
+          m.holdDuration > TUNING.AI_PRESSURE_HOLD_MAX ||
+          lDist > 11.5 ||
+          (m.holdDuration > 0.28 && !committing)
+        ) {
+          return { decision: 'cancel', moveX: lx, moveZ: lz };
+        }
+        return { decision: 'hold', moveX: lx, moveZ: lz };
+      }
+
+      case 'brace': {
+        const paperIncomingClash =
+          (locked.actionType === 'standard_clash' || locked.actionType === 'paper_wrap') &&
+          (locked.actionPhase === 'windup' || locked.actionPhase === 'active') &&
+          lDist <= TUNING.ROCK_BRACE_RADIUS + 2.6;
+        const paperInFront =
+          lx * sel.facingX + lz * sel.facingZ >= TUNING.ROCK_BRACE_FRONT_DOT * 0.9 || true;
+        if (ready && paperIncomingClash && paperInFront) {
+          return { decision: 'release', moveX: lx, moveZ: lz };
+        }
+        if (
+          m.holdDuration > TUNING.AI_BRACE_HOLD_MAX ||
+          lDist > 11.0 ||
+          (m.holdDuration > 0.36 && lockedVelDotToMe < 0.1 && locked.actionType === 'none')
+        ) {
+          return { decision: 'cancel', moveX: lx, moveZ: lz };
+        }
+        return { decision: 'hold', moveX: lx, moveZ: lz };
+      }
+
+      case 'paper_wrap': {
+        // Steer around Rock's flank while holding!
+        const sideSign = lx * lockedFaceZ - lz * lockedFaceX >= 0 ? 1 : -1;
+        const flankMoveX = lx * 0.38 + -lz * sideSign * 0.92;
+        const flankMoveZ = lz * 0.38 + lx * sideSign * 0.92;
+        const rockVulnerable =
+          lockedSpeed <= TUNING.PAPER_PRESSURE_ROCK_PLANTED_SPEED ||
+          locked.actionType === 'brace' ||
+          locked.actionPhase === 'recovery' ||
+          locked.actionPhase === 'active';
+        if (
+          ready &&
+          myFrontDotOnLocked < TUNING.PAPER_PRESSURE_FLANK_MAX_FRONT_DOT - 0.04 &&
+          rockVulnerable &&
+          lDist <= TUNING.PAPER_PRESSURE_REACH + 1.9
+        ) {
+          return { decision: 'release', moveX: lx, moveZ: lz };
+        }
+        if (
+          m.holdDuration > TUNING.AI_PRESSURE_HOLD_MAX ||
+          lDist > 10.5 ||
+          (m.holdDuration > 0.42 && !rockVulnerable && myFrontDotOnLocked > 0.62)
+        ) {
+          return { decision: 'cancel', moveX: flankMoveX, moveZ: flankMoveZ };
+        }
+        return { decision: 'hold', moveX: flankMoveX, moveZ: flankMoveZ };
+      }
+
+      case 'fold_wrap': {
+        // Backstep away from Scissors to bait a specific missed attack, then wrap during THAT recovery!
+        const baitedReady =
+          locked.baitedByPaperId === sel.id &&
+          locked.baitedActionId > 0 &&
+          locked.baitedActionId === locked.actionId &&
+          locked.actionPhase === 'recovery' &&
+          lockedWin.remainingRecovery >= TUNING.PAPER_WINDUP &&
+          lDist <= TUNING.PAPER_WRAP_REACH + 2.3;
+        if (ready && baitedReady) {
+          return { decision: 'release', moveX: lx, moveZ: lz };
+        }
+        if (m.holdDuration > TUNING.AI_FOLD_HOLD_MAX || lDist > 10.5) {
+          return { decision: 'cancel', moveX: -lx, moveZ: -lz };
+        }
+        return { decision: 'hold', moveX: -lx, moveZ: -lz };
+      }
+
+      case 'cut_lane': {
+        // ONLY release when locked Paper fires a live ground pass whose path Scissors can cross!
+        if (
+          ready &&
+          this.ball.carrierId === null &&
+          this.ball.isGroundPass &&
+          this.ball.livePassOriginFaction === 'paper' &&
+          this.ball.livePassOriginAthleteId === locked.id
+        ) {
+          const activeHorizon = TUNING.CUT_LANE_WINDUP + TUNING.CUT_LANE_ACTIVE * 0.72;
+          const ballFutureX = this.ball.x + this.ball.vx * activeHorizon;
+          const ballFutureZ = this.ball.z + this.ball.vz * activeHorizon;
+          const bdx = ballFutureX - sel.x;
+          const bdz = ballFutureZ - sel.z;
+          const bDist = Math.hypot(bdx, bdz) || 1;
+          const maxReach =
+            TUNING.CUT_LANE_SPEED * TUNING.CUT_LANE_ACTIVE + TUNING.CUT_LANE_INTERCEPT_RADIUS;
+          if (bDist <= maxReach) {
+            return { decision: 'release', moveX: bdx / bDist, moveZ: bdz / bDist };
+          }
+          // Pass went out of reach -> cancel cleanly without dashing into recovery!
+          return { decision: 'cancel', moveX: lx, moveZ: lz };
+        }
+
+        // Cancel cleanly if Paper lost the ball (without passing), shot, or timed out!
+        const paperStillHolding = this.ball.carrierId === locked.id;
+        const livePassFromLocked =
+          this.ball.carrierId === null &&
+          this.ball.isGroundPass &&
+          this.ball.livePassOriginAthleteId === locked.id;
+        if (m.holdDuration > TUNING.AI_CUT_LANE_HOLD_MAX || (!paperStillHolding && !livePassFromLocked)) {
+          return { decision: 'cancel', moveX: lx, moveZ: lz };
+        }
+
+        // Shadow the likeliest passing lane while waiting
+        const outlet = this.findRivalLikelyOutlet(locked);
+        if (outlet) {
+          const midX = locked.x * 0.45 + outlet.x * 0.55;
+          const midZ = locked.z * 0.45 + outlet.z * 0.55;
+          const mdx = midX - sel.x;
+          const mdz = midZ - sel.z;
+          const md = Math.hypot(mdx, mdz) || 1;
+          return { decision: 'hold', moveX: mdx / md, moveZ: mdz / md };
+        }
+        return { decision: 'hold', moveX: lx, moveZ: lz };
+      }
+
+      case 'cross_cut': {
+        // Burst diagonally onto committed/recovering Rock's flank if remaining window >= windup!
+        const sideSign = lx * lockedFaceZ - lz * lockedFaceX >= 0 ? 1 : -1;
+        const flankMoveX = lx * 0.45 + -lz * sideSign * 0.89;
+        const flankMoveZ = lz * 0.45 + lx * sideSign * 0.89;
+
+        const rockVulnerable =
+          locked.actionType !== 'none' && lockedWin.totalRemaining >= TUNING.SCISSORS_WINDUP;
+        if (
+          ready &&
+          rockVulnerable &&
+          myFrontDotOnLocked < TUNING.SCISSORS_FLANK_MAX_FRONT_DOT - 0.04 &&
+          lDist <= TUNING.SCISSORS_REACH + 2.6
+        ) {
+          return { decision: 'release', moveX: lx, moveZ: lz };
+        }
+        if (
+          m.holdDuration > TUNING.AI_PRESSURE_HOLD_MAX ||
+          lDist > 11.0 ||
+          (m.holdDuration > 0.32 && locked.actionType === 'none')
+        ) {
+          return { decision: 'cancel', moveX: flankMoveX, moveZ: flankMoveZ };
+        }
+        return { decision: 'hold', moveX: flankMoveX, moveZ: flankMoveZ };
+      }
+    }
+  }
+
+  /**
+   * AI Managers use the exact same ManagerInput, movement, pickup, pass, shot,
+   * and matchup skill rules as human players.
    */
   private computeAIManagerInput(faction: FactionId, dt: number): ManagerInput {
     const m = this.managers[faction];
@@ -1497,195 +2626,340 @@ export class MatchEngine {
 
     const hasBall = this.ball.carrierId === sel.id;
 
-    // Auto-switch off-ball AI to closest outfielder
-    if (!hasBall && !m.holdStartedWithoutBall && m.aiReactionTimer <= 0) {
-      const closest = this.findBestOutfielderForBall(faction, null);
-      if (closest && closest.id !== sel.id) {
-        const dSel = Math.hypot(sel.x - this.ball.x, sel.z - this.ball.z);
-        const dClosest = Math.hypot(closest.x - this.ball.x, closest.z - this.ball.z);
-        if (dClosest + 2.5 < dSel) {
-          inp.switchPressed = true;
-          m.aiReactionTimer = TUNING.AI_REACTION_DELAY_MIN;
-          return inp;
+    // === 1. ON-BALL DECISION ENGINE (Shoot vs Pass vs Carry on tunable interval) ===
+    if (hasBall) {
+      m.aiIntent = 'none';
+      m.aiTargetId = null;
+
+      // Evaluate shots on BOTH rival goals using the exact assisted shot path
+      const shotEval = this.evaluateShotCandidates(sel);
+
+      // Maintain committed target rival goal briefly to avoid jitter, switch early when other goal clearly opens
+      const otherFactions = FACTIONS.filter((f) => f !== faction);
+      const score0 = shotEval.byGoal[otherFactions[0]] ?? -1;
+      const score1 = shotEval.byGoal[otherFactions[1]] ?? -1;
+      if (!m.aiAttackGoal || m.aiAttackGoal === faction || m.aiAttackGoalTimer <= 0) {
+        if (score0 > -0.5 || score1 > -0.5) {
+          m.aiAttackGoal = score0 >= score1 ? otherFactions[0] : otherFactions[1];
+        } else {
+          m.aiAttackGoal = this.pickBestAttackGoal(faction, sel.x, sel.z);
+        }
+        m.aiAttackGoalTimer = TUNING.AI_GOAL_COMMIT_SEC;
+      } else {
+        const curGoal = m.aiAttackGoal;
+        const altGoal = otherFactions[0] === curGoal ? otherFactions[1] : otherFactions[0];
+        const curScore = shotEval.byGoal[curGoal] ?? -1;
+        const altScore = shotEval.byGoal[altGoal] ?? -1;
+        if (altScore > curScore + TUNING.AI_GOAL_SWITCH_MARGIN && altScore >= TUNING.AI_SHOT_SCORE_THRESHOLD) {
+          m.aiAttackGoal = altGoal;
+          m.aiAttackGoalTimer = TUNING.AI_GOAL_COMMIT_SEC;
         }
       }
-    }
 
-    if (hasBall) {
-      const targetGoalFaction = this.pickBestAttackGoal(faction, sel.x, sel.z);
-      const goal = getGoalCenter(targetGoalFaction);
-      const dx = goal.x - sel.x;
-      const dz = goal.z - sel.z;
-      const distGoal = Math.hypot(dx, dz) || 1;
-      const gx = dx / distGoal;
-      const gz = dz / distGoal;
+      const carryDir = this.computeCarryDirection(sel, m.aiAttackGoal);
+      inp.moveX = carryDir.x;
+      inp.moveZ = carryDir.z;
 
-      inp.moveX = gx;
-      inp.moveZ = gz;
-
-      const rival = this.findNearestRival(sel);
-      const distRival = rival ? Math.hypot(rival.x - sel.x, rival.z - sel.z) : 99;
-
-      if (distGoal < TUNING.AI_SHOOT_RANGE && distRival > 3.2) {
-        inp.action2Down = true;
+      // If K was still held from prior off-ball tick, release 1 tick so executeShoot gets clean rising edge
+      if (m.prevAction2Down) {
+        inp.action2Down = false;
         return inp;
       }
 
-      if (m.aiPassTimer <= 0 && (distRival < 6.5 || this.rand() < 0.06)) {
-        const mate = this.findOpenTeammate(sel);
-        if (mate) {
-          const mx = mate.x - sel.x;
-          const mz = mate.z - sel.z;
-          const md = Math.hypot(mx, mz) || 1;
-          inp.moveX = mx / md;
-          inp.moveZ = mz / md;
-          inp.action1Pressed = true;
-          m.aiPassTimer = TUNING.AI_PASS_DECISION_INTERVAL + this.rand() * 0.4;
-          return inp;
+      if (m.aiDecisionTimer <= 0) {
+        m.aiDecisionTimer = TUNING.AI_ON_BALL_DECISION_SEC;
+
+        const bestShot = shotEval.best;
+        const bestPass = this.evaluatePassCandidates(sel);
+        const nearestRival = this.findNearestRival(sel);
+        const rivalDist = nearestRival ? Math.hypot(nearestRival.x - sel.x, nearestRival.z - sel.z) : 20;
+
+        // Option A: Shoot through a clear lane (arcade-paced: brief touch then fire!)
+        const bestShotScore = bestShot && !bestShot.blocked ? bestShot.score : 0;
+        const canShootNow =
+          bestShot !== null &&
+          !bestShot.blocked &&
+          bestShot.score >= TUNING.AI_SHOT_SCORE_THRESHOLD &&
+          (m.aiPossessionAge >= TUNING.AI_MIN_TOUCH_BEFORE_SHOT_SEC || bestShot.score >= 0.58);
+
+        if (canShootNow && bestShot) {
+          // Only prefer a pass over a valid shot if a teammate has an overwhelmingly better open shot
+          const passClearlyBetter =
+            bestPass !== null && bestPass.mateShotScore > bestShot.score + 0.28 && rivalDist < 4.2;
+          if (!passClearlyBetter) {
+            inp.moveX = bestShot.rawAimX;
+            inp.moveZ = bestShot.rawAimZ;
+            inp.action2Down = true;
+            m.aiAttackGoal = bestShot.goalFaction;
+            return inp;
+          }
+        }
+
+        // Option B: Pass to reachable teammate through an unblocked lane (avoid midfield hot-potato!)
+        if (bestPass !== null && bestPass.score >= TUNING.AI_PASS_SCORE_THRESHOLD) {
+          const rivalInFront =
+            nearestRival !== null &&
+            ((nearestRival.x - sel.x) * carryDir.x + (nearestRival.z - sel.z) * carryDir.z) /
+              Math.max(0.1, rivalDist) >
+              0.25;
+          const underImmediateThreat =
+            rivalDist < 3.0 || (rivalInFront && rivalDist < TUNING.AI_PRESSURE_RADIUS);
+          const setsUpBetterShot =
+            bestPass.mateShotScore >= TUNING.AI_SHOT_SCORE_THRESHOLD &&
+            bestPass.mateShotScore > bestShotScore + 0.16;
+          const progressiveRelease =
+            m.aiPossessionAge >= TUNING.AI_MIN_TOUCH_BEFORE_PASS_SEC &&
+            bestPass.progress >= 0.42 &&
+            rivalInFront &&
+            rivalDist < 7.2;
+
+          if (underImmediateThreat || setsUpBetterShot || progressiveRelease) {
+            inp.moveX = bestPass.aimX;
+            inp.moveZ = bestPass.aimZ;
+            inp.action1Pressed = true;
+            m.aiPassTimer = TUNING.AI_ON_BALL_DECISION_SEC * 2;
+            return inp;
+          }
         }
       }
 
-      if (rival && distRival < 6.5) {
-        const rx = rival.x - sel.x;
-        const rz = rival.z - sel.z;
-        const sideSign = rx * gz - rz * gx >= 0 ? -1 : 1;
-        inp.moveX = gx * 0.72 + -gz * sideSign * 0.68;
-        inp.moveZ = gz * 0.72 + gx * sideSign * 0.68;
-      }
-
+      // Option C: Carry into open space / shooting lane
       return inp;
     }
 
-    // DEFENDING / CONTESTING BALL
-    const carrier = this.ball.carrierId ? this.athletesById.get(this.ball.carrierId) ?? null : null;
-    const focusRival =
-      carrier && carrier.faction !== faction ? carrier : this.findNearestRival(sel);
+    // === 2. EXPLICIT OFF-BALL INTENTS: TAP CLASH & ACTIVE SKILL CHARGE ===
 
-    const tx = focusRival ? focusRival.x : this.ball.x + this.ball.vx * 0.15;
-    const tz = focusRival ? focusRival.z : this.ball.z + this.ball.vz * 0.15;
-    const dx = tx - sel.x;
-    const dz = tz - sel.z;
-    const dist = Math.hypot(dx, dz) || 1;
+    // 2a. Explicit standard clash tap MUST release on the very next tick!
+    if (m.aiIntent === 'tap_clash') {
+      const tObj = m.aiTargetId ? this.athletesById.get(m.aiTargetId) : null;
+      if (tObj) {
+        const tdx = tObj.x - sel.x;
+        const tdz = tObj.z - sel.z;
+        const td = Math.hypot(tdx, tdz) || 1;
+        inp.moveX = tdx / td;
+        inp.moveZ = tdz / td;
+      }
+      inp.action2Down = false;
+      m.aiIntent = 'none';
+      m.aiTargetId = null;
+      m.aiClashCooldown = TUNING.AI_CLASH_COOLDOWN;
+      return inp;
+    }
 
-    inp.moveX = dx / dist;
-    inp.moveZ = dz / dist;
+    // 2b. Explicit active skill charge: steer, release when ripe, OR cancel cleanly (zero dash/recovery!)
+    if (m.aiIntent === 'charge_skill') {
+      if (!m.holdStartedWithoutBall || m.chargeCancelled) {
+        m.aiIntent = 'none';
+        m.aiTargetId = null;
+        inp.action2Down = false;
+        inp.cancelCharge = true;
+        return inp;
+      }
 
-    // If currently charging a locked matchup skill, steer execution & release at the right moment!
-    if (m.holdStartedWithoutBall && m.prevAction2Down && !m.chargeCancelled) {
       const locked = m.lockedTargetId ? this.athletesById.get(m.lockedTargetId) : null;
       const skill = m.lockedSkill;
       if (!locked || !skill) {
+        m.aiIntent = 'none';
+        m.aiTargetId = null;
         inp.action2Down = false;
+        inp.cancelCharge = true;
         return inp;
       }
 
-      const ldx = locked.x - sel.x;
-      const ldz = locked.z - sel.z;
-      const lDist = Math.hypot(ldx, ldz) || 1;
-      const lx = ldx / lDist;
-      const lz = ldz / lDist;
+      const evalCharge = this.evaluateActiveSkillCharge(sel, m, locked, skill);
+      inp.moveX = evalCharge.moveX;
+      inp.moveZ = evalCharge.moveZ;
 
-      // Steer execution based on the exact matchup skill!
-      if (skill === 'fold_wrap') {
-        if (m.holdDuration < TUNING.SIGNATURE_HOLD_MIN + 0.08) {
-          // Hold + backstep away from Scissors to bait a whiff!
-          inp.moveX = -lx;
-          inp.moveZ = -lz;
-          inp.action2Down = true;
-          return inp;
-        }
-        // Release toward Scissors once baited or after brief hold
-        if (locked.actionPhase === 'recovery' || m.holdDuration > 0.55) {
-          inp.moveX = lx;
-          inp.moveZ = lz;
-          inp.action2Down = false;
-          m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 1.2;
-          return inp;
-        }
-        inp.moveX = -lx;
-        inp.moveZ = -lz;
-        inp.action2Down = true;
-        return inp;
-      }
-
-      if (skill === 'paper_wrap') {
-        // Steer around Rock's flank before releasing!
-        const sideSign = lx * locked.facingZ - lz * locked.facingX >= 0 ? 1 : -1;
-        inp.moveX = lx * 0.45 + -lz * sideSign * 0.89;
-        inp.moveZ = lz * 0.45 + lx * sideSign * 0.89;
-        if (m.holdDuration >= TUNING.SIGNATURE_HOLD_MIN + 0.08) {
-          inp.moveX = lx;
-          inp.moveZ = lz;
-          inp.action2Down = false;
-          m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 1.2;
-          return inp;
-        }
-        inp.action2Down = true;
-        return inp;
-      }
-
-      if (skill === 'cross_cut') {
-        // Aim diagonally onto Rock's flank!
-        const perpX = -lz;
-        const perpZ = lx;
-        inp.moveX = lx * 0.58 + perpX * 0.81;
-        inp.moveZ = lz * 0.58 + perpZ * 0.81;
-        if (m.holdDuration >= TUNING.SIGNATURE_HOLD_MIN + 0.05) {
-          inp.action2Down = false;
-          m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 1.2;
-          return inp;
-        }
-        inp.action2Down = true;
-        return inp;
-      }
-
-      if (skill === 'cut_lane') {
-        // Wait for Paper's live ground pass or dash across passing lane!
-        if (
-          this.ball.isGroundPass &&
-          this.ball.livePassOriginAthleteId === locked.id &&
-          m.holdDuration >= TUNING.SIGNATURE_HOLD_MIN
-        ) {
-          const bdx = this.ball.x + this.ball.vx * 0.14 - sel.x;
-          const bdz = this.ball.z + this.ball.vz * 0.14 - sel.z;
-          const bLen = Math.hypot(bdx, bdz) || 1;
-          inp.moveX = bdx / bLen;
-          inp.moveZ = bdz / bLen;
-          inp.action2Down = false;
-          m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 1.2;
-          return inp;
-        }
-        if (m.holdDuration > 0.65) {
-          // Abort long hold
-          inp.action2Down = false;
-          m.aiSignatureCooldown = 1.4;
-          return inp;
-        }
-        inp.action2Down = true;
-        return inp;
-      }
-
-      // Shoulder Drive or Brace: aim toward locked rival and release once ready
-      inp.moveX = lx;
-      inp.moveZ = lz;
-      if (m.holdDuration >= TUNING.SIGNATURE_HOLD_MIN + 0.05) {
+      if (evalCharge.decision === 'release') {
+        m.aiIntent = 'none';
+        m.aiTargetId = null;
         inp.action2Down = false;
-        m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 1.2;
-      } else {
-        inp.action2Down = true;
+        m.aiSignatureCooldown = TUNING.AI_SIGNATURE_COOLDOWN + this.rand() * 0.7;
+        return inp;
       }
+      if (evalCharge.decision === 'cancel') {
+        m.aiIntent = 'none';
+        m.aiTargetId = null;
+        inp.action2Down = false;
+        inp.cancelCharge = true;
+        m.aiSignatureCooldown = Math.max(m.aiSignatureCooldown, 0.55);
+        return inp;
+      }
+      inp.action2Down = true;
       return inp;
     }
 
-    // Decide whether to initiate a poke, standard clash, pressure skill, or reversal!
-    if (focusRival && focusRival.faction !== faction && dist < 9.5) {
-      const matchupSkill = getMatchupSkill(faction, focusRival.faction);
-      const rivalCommitted =
-        focusRival.actionType !== 'none' &&
-        (focusRival.actionPhase === 'windup' ||
-          focusRival.actionPhase === 'active' ||
-          focusRival.actionPhase === 'recovery');
+    // Safety guard: if somehow holding without an intent, cancel cleanly
+    if (m.holdStartedWithoutBall || m.prevAction2Down) {
+      inp.action2Down = false;
+      inp.cancelCharge = true;
+      return inp;
+    }
 
+    // === 3. AUTO-SWITCH TO ASSIGNED PRIMARY BALL CONTESTER ===
+    if (m.aiReactionTimer <= 0 && m.aiChaserId && m.aiChaserId !== sel.id && sel.actionPhase === 'none') {
+      const nextBySwitch = this.findBestOutfielderForBall(faction, sel.id);
+      if (nextBySwitch && nextBySwitch.id === m.aiChaserId) {
+        inp.switchPressed = true;
+        m.aiReactionTimer = TUNING.AI_REACTION_DELAY_MIN;
+        return inp;
+      }
+    }
+
+    const carrier = this.ball.carrierId ? this.athletesById.get(this.ball.carrierId) ?? null : null;
+
+    // === 4. LOOSE BALL DECISION STATE (Chase reachable pickup point, NOT nearest rival!) ===
+    if (carrier === null) {
+      const intercept = this.predictLooseBallIntercept(sel);
+      const idx = intercept.x - sel.x;
+      const idz = intercept.z - sel.z;
+      const iDist = Math.hypot(idx, idz) || 1;
+      inp.moveX = idx / iDist;
+      inp.moveZ = idz / iDist;
+
+      // Only contest a rival if they are simultaneously arriving right on top of the ball!
+      const ballDist = Math.hypot(this.ball.x - sel.x, this.ball.z - sel.z);
+      if (ballDist < 5.5) {
+        let contestRival: AthleteState | null = null;
+        let contestRivalBallDist = 3.8;
+        for (const r of this.athletes) {
+          if (r.faction === faction || r.benchedTimer > 0 || r.knockdownTimer > 0) continue;
+          const dRB = Math.hypot(r.x - this.ball.x, r.z - this.ball.z);
+          const dSR = Math.hypot(r.x - sel.x, r.z - sel.z);
+          if (dRB < contestRivalBallDist && dSR < 4.8) {
+            contestRivalBallDist = dRB;
+            contestRival = r;
+          }
+        }
+
+        if (contestRival) {
+          const rdx = contestRival.x - sel.x;
+          const rdz = contestRival.z - sel.z;
+          const rDist = Math.hypot(rdx, rdz) || 1;
+
+          if (m.aiSignatureCooldown <= 0 && sel.actionPhase === 'none') {
+            const skill = this.shouldStartMatchupSkill(sel, contestRival);
+            if (skill) {
+              inp.moveX = rdx / rDist;
+              inp.moveZ = rdz / rDist;
+              inp.action2Down = true;
+              m.aiIntent = 'charge_skill';
+              m.aiDesiredSkill = skill;
+              m.aiTargetId = contestRival.id;
+              return inp;
+            }
+          }
+
+          if (
+            m.aiClashCooldown <= 0 &&
+            sel.actionPhase === 'none' &&
+            rDist <= TUNING.STANDARD_REACH + 0.45 &&
+            contestRival.actionType !== 'brace' &&
+            (rpsBeats(faction, contestRival.faction) || contestRival.actionPhase === 'recovery')
+          ) {
+            inp.moveX = rdx / rDist;
+            inp.moveZ = rdz / rDist;
+            inp.action2Down = true;
+            m.aiIntent = 'tap_clash';
+            m.aiTargetId = contestRival.id;
+            return inp;
+          }
+        }
+      }
+
+      return inp;
+    }
+
+    // === 5. TEAMMATE HAS BALL (Fallback movement if not selected carrier) ===
+    if (carrier.faction === faction) {
+      const openGoal = getGoalCenter(m.aiAttackGoal ?? this.pickBestAttackGoal(faction, sel.x, sel.z));
+      const dx = openGoal.x - sel.x;
+      const dz = openGoal.z - sel.z;
+      const d = Math.hypot(dx, dz) || 1;
+      inp.moveX = dx / d;
+      inp.moveZ = dz / d;
+      return inp;
+    }
+
+    // === 6. RIVAL HAS BALL (Press, Third-Party Turnover Readiness, or Purposeful Matchup Skill) ===
+    const myGoal = getGoalCenter(faction);
+    const otherRivalFaction = FACTIONS.find((f) => f !== faction && f !== carrier.faction)!;
+    const otherRivalGoal = getGoalCenter(otherRivalFaction);
+
+    const distCarrierToMyGoal = Math.hypot(carrier.x - myGoal.x, carrier.z - myGoal.z);
+    const distCarrierToOtherGoal = Math.hypot(carrier.x - otherRivalGoal.x, carrier.z - otherRivalGoal.z);
+    const distSelToCarrier = Math.hypot(carrier.x - sel.x, carrier.z - sel.z);
+
+    // Check if the two rivals are attacking each other far from our goal
+    const rivalAttackingOtherRival =
+      distCarrierToOtherGoal + 6.0 < distCarrierToMyGoal && distCarrierToMyGoal > 24.0;
+    if (rivalAttackingOtherRival) {
+      let otherRivalPressing = false;
+      for (const r of this.athletes) {
+        if (r.faction === otherRivalFaction && r.role !== 'gk' && r.benchedTimer <= 0) {
+          if (Math.hypot(r.x - carrier.x, r.z - carrier.z) < 7.5) {
+            otherRivalPressing = true;
+            break;
+          }
+        }
+      }
+      if (otherRivalPressing && distSelToCarrier > 8.5) {
+        // Let the two rivals fight over the ball while staying poised on the midfield turnover side!
+        const poachX = carrier.x * 0.55 + myGoal.x * 0.15;
+        const poachZ = carrier.z * 0.55 + myGoal.z * 0.15;
+        const pdx = poachX - sel.x;
+        const pdz = poachZ - sel.z;
+        const pd = Math.hypot(pdx, pdz) || 1;
+        inp.moveX = pdx / pd;
+        inp.moveZ = pdz / pd;
+        return inp;
+      }
+    }
+
+    // Press the rival carrier directly (slightly leading their movement)
+    const leadX = carrier.x + carrier.vx * 0.12;
+    const leadZ = carrier.z + carrier.vz * 0.12;
+    const dx = leadX - sel.x;
+    const dz = leadZ - sel.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    inp.moveX = dx / dist;
+    inp.moveZ = dz / dist;
+
+    // Respect restart protection zone
+    if (
+      this.restartProtectionTimer > 0 &&
+      this.restartFaction === carrier.faction &&
+      Math.hypot(carrier.x - this.restartCenterX, carrier.z - this.restartCenterZ) <=
+        TUNING.RESTART_ZONE_RADIUS
+    ) {
+      return inp;
+    }
+
+    if (sel.actionPhase !== 'none') return inp;
+
+    // Evaluate purposeful matchup skill, poke, or standard clash with realistic reaction delay
+    const cdx = carrier.x - sel.x;
+    const cdz = carrier.z - sel.z;
+    const cDist = Math.hypot(cdx, cdz) || 1;
+
+    // Also check if another rival near the ball is actively committing against us (e.g. for Reversals)
+    let skillCandidate: AthleteState = carrier;
+    for (const r of this.athletes) {
+      if (r.faction === faction || r.benchedTimer > 0 || r.knockdownTimer > 0) continue;
+      if (r.actionType !== 'none' && Math.hypot(r.x - sel.x, r.z - sel.z) < 8.0) {
+        const s = this.shouldStartMatchupSkill(sel, r);
+        if (s) {
+          skillCandidate = r;
+          break;
+        }
+      }
+    }
+
+    const candDx = skillCandidate.x - sel.x;
+    const candDz = skillCandidate.z - sel.z;
+    const candDist = Math.hypot(candDx, candDz) || 1;
+
+    if (candDist < 14.5) {
       if (m.aiPendingClashDelay < 0) {
         m.aiPendingClashDelay =
           TUNING.AI_REACTION_DELAY_MIN +
@@ -1695,46 +2969,56 @@ export class MatchEngine {
         if (m.aiPendingClashDelay <= 0) {
           m.aiPendingClashDelay = -1;
 
-          // Pressure move against favourable matchup OR Reversal in response to readable commitment!
-          const wantPressure =
-            matchupSkill !== null &&
-            isPressureSkill(matchupSkill) &&
-            m.aiSignatureCooldown <= 0 &&
-            dist < 8.0 &&
-            this.rand() < 0.42;
-          const wantReversal =
-            matchupSkill !== null &&
-            !isPressureSkill(matchupSkill) &&
-            m.aiSignatureCooldown <= 0 &&
-            rivalCommitted &&
-            dist < 6.8 &&
-            this.rand() < 0.55;
-
-          if (wantPressure || wantReversal) {
-            inp.action2Down = true; // start charging locked matchup skill!
-            return inp;
+          // 1. Purposeful matchup skill (only if timing window fits & opening is real!)
+          if (m.aiSignatureCooldown <= 0) {
+            const skill = this.shouldStartMatchupSkill(sel, skillCandidate);
+            if (skill) {
+              inp.moveX = candDx / candDist;
+              inp.moveZ = candDz / candDist;
+              inp.action2Down = true;
+              m.aiIntent = 'charge_skill';
+              m.aiDesiredSkill = skill;
+              m.aiTargetId = skillCandidate.id;
+              return inp;
+            }
           }
 
-          if (dist < TUNING.POKE_REACH + 0.8 && this.ball.carrierId === focusRival.id && this.rand() < 0.45) {
+          // 2. Fast Poke to strip exposed ball cleanly (0.05s windup)
+          const ballDist = Math.hypot(this.ball.x - sel.x, this.ball.z - sel.z);
+          if (m.aiPokeCooldown <= 0 && ballDist <= TUNING.POKE_REACH + 0.55) {
+            const bdx = this.ball.x - sel.x;
+            const bdz = this.ball.z - sel.z;
+            const bd = Math.hypot(bdx, bdz) || 1;
+            inp.moveX = bdx / bd;
+            inp.moveZ = bdz / bd;
             inp.action1Pressed = true;
+            m.aiPokeCooldown = TUNING.AI_POKE_COOLDOWN;
             return inp;
           }
 
-          if (dist < 4.5 && this.ball.carrierId === focusRival.id) {
-            // Short tap Standard Clash
-            inp.action2Down = true;
-            m.aiSignatureCooldown = Math.max(m.aiSignatureCooldown, 0.45);
-            return inp;
+          // 3. Explicit Standard Clash Tap (releases on next tick, never morphs into charge!)
+          if (
+            m.aiClashCooldown <= 0 &&
+            cDist <= TUNING.STANDARD_REACH + 0.55 &&
+            carrier.actionType !== 'brace'
+          ) {
+            const carrierFacingMe =
+              (carrier.facingX * -cdx + carrier.facingZ * -cdz) / cDist > 0.45;
+            const favorableOrUnanswered =
+              rpsBeats(faction, carrier.faction) || !carrierFacingMe || carrier.actionPhase === 'recovery';
+            if (favorableOrUnanswered) {
+              inp.moveX = cdx / cDist;
+              inp.moveZ = cdz / cDist;
+              inp.action2Down = true;
+              m.aiIntent = 'tap_clash';
+              m.aiTargetId = carrier.id;
+              return inp;
+            }
           }
         }
       }
     } else {
       m.aiPendingClashDelay = -1;
-    }
-
-    // Release tap clash cleanly on next tick
-    if (m.prevAction2Down && m.holdDuration < TUNING.SIGNATURE_HOLD_MIN && m.aiSignatureCooldown > 0.2) {
-      inp.action2Down = false;
     }
 
     return inp;
