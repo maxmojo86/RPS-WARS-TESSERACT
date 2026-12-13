@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Gamepad2, LogOut, Volume2, VolumeX } from 'lucide-react';
+import { Gamepad2, LogOut, Mic, MicOff, Volume2, VolumeX } from 'lucide-react';
 import {
   FACTIONS,
   FACTION_META,
@@ -25,6 +25,8 @@ interface MatchHudProps {
   captionFaction: FactionId | null;
   muted: boolean;
   onToggleMute: () => void;
+  commentaryEnabled: boolean;
+  onToggleCommentary: () => void;
   onExitToTitle: () => void;
   showTouchControls: boolean;
   onToggleTouchControls: () => void;
@@ -65,6 +67,8 @@ export function MatchHud({
   captionFaction,
   muted,
   onToggleMute,
+  commentaryEnabled,
+  onToggleCommentary,
   onExitToTitle,
   showTouchControls,
   onToggleTouchControls,
@@ -257,6 +261,25 @@ export function MatchHud({
           >
             <Gamepad2 className="w-4 h-4" />
             <span className="hidden md:inline">Touch Pad</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCommentary}
+            aria-label={commentaryEnabled ? 'Disable commentary pop-ups' : 'Enable commentary pop-ups'}
+            aria-pressed={commentaryEnabled}
+            title={commentaryEnabled ? 'Commentary: On' : 'Commentary: Off'}
+            className={`h-9 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              commentaryEnabled
+                ? 'bg-slate-800 border-slate-500 text-white'
+                : 'bg-[#0b1017]/90 border-slate-700/70 text-slate-400 hover:text-white'
+            }`}
+          >
+            {commentaryEnabled ? (
+              <Mic className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <MicOff className="w-4 h-4 text-slate-500" />
+            )}
+            <span className="hidden md:inline">Commentary</span>
           </button>
           <button
             type="button"

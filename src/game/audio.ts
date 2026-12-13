@@ -39,7 +39,7 @@ export class StadiumAudio {
     }
   }
 
-  public announceWelcome(): void {
+  public announceWelcome(onSpeechEnd?: () => void): void {
     if (this.muted) return;
     this.unlock();
     this.playStadiumFanfare();
@@ -51,6 +51,10 @@ export class StadiumAudio {
         utter.rate = 0.96;
         utter.pitch = 0.88;
         utter.volume = 0.95;
+        if (onSpeechEnd) {
+          utter.onend = () => onSpeechEnd();
+          utter.onerror = () => onSpeechEnd();
+        }
         window.speechSynthesis.speak(utter);
       } catch {
         // Speech playback unavailable; match proceeds cleanly with caption
@@ -94,7 +98,7 @@ export class StadiumAudio {
     this.playTone(523.2, 523.2, 0.72, 'sine', 0.09, 0.14);
   }
 
-  public playEvent(ev: GameEvent): void {
+  public playEvent(ev: GameEvent, onWelcomeSpeechEnd?: () => void): void {
     if (this.muted) return;
     this.unlock();
 
@@ -172,7 +176,7 @@ export class StadiumAudio {
         break;
       case 'announcement':
         if (ev.label === 'Welcome to the Tesseract') {
-          this.announceWelcome();
+          this.announceWelcome(onWelcomeSpeechEnd);
         }
         break;
     }

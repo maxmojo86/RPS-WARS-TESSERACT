@@ -1,0 +1,167 @@
+{
+  "title": "RPS WARS: TESSERACT — Claymation Commentators",
+  "atlas": {
+    "width": 1536,
+    "height": 1024,
+    "columns": 3,
+    "rows": 2,
+    "frameWidth": 512,
+    "frameHeight": 512,
+    "origin": "top-left",
+    "pivot": {
+      "x": 256,
+      "y": 500
+    }
+  },
+  "commentators": {
+    "rock": {
+      "name": "Vance Sterling",
+      "role": "Dry play-by-play anchor",
+      "atlas": "atlases/rock.png",
+      "frameOrder": [
+        "idle",
+        "blink",
+        "talk_small",
+        "talk_wide",
+        "side_eye",
+        "laugh"
+      ],
+      "lines": {
+        "intro": "Welcome to the Tesseract.",
+        "goal": "One touch. That’ll do.",
+        "miss": "He’s put it into next week."
+      }
+    },
+    "paper": {
+      "name": "Dr. Mara Chen",
+      "role": "Calm tactical analyst",
+      "atlas": "atlases/paper.png",
+      "frameOrder": [
+        "idle",
+        "blink",
+        "talk_small",
+        "talk_wide",
+        "thinking",
+        "surprise"
+      ],
+      "lines": {
+        "intercept": "She was moving before the pass left his foot.",
+        "reversal": "Watch the footwork. That’s what opened the gap.",
+        "turnover": "Both teams went for the ball. The third went for the space."
+      }
+    },
+    "scissors": {
+      "name": "Brix Kowalski",
+      "role": "Excitable colour commentator",
+      "atlas": "atlases/scissors.png",
+      "frameOrder": [
+        "idle",
+        "blink",
+        "talk_small",
+        "talk_wide",
+        "gasp",
+        "cheer"
+      ],
+      "lines": {
+        "goal": "THAT gap? He scored through THAT gap?",
+        "reversal": "OHH! Rock never saw the cut!",
+        "late_goal": "I was already packing up!"
+      }
+    }
+  },
+  "clips": {
+    "idle": {
+      "loop": true,
+      "frames": [
+        [
+          0,
+          1400
+        ],
+        [
+          1,
+          100
+        ],
+        [
+          0,
+          900
+        ]
+      ]
+    },
+    "talk": {
+      "loop": true,
+      "frames": [
+        [
+          2,
+          110
+        ],
+        [
+          3,
+          105
+        ],
+        [
+          2,
+          100
+        ],
+        [
+          0,
+          85
+        ],
+        [
+          3,
+          115
+        ],
+        [
+          2,
+          85
+        ]
+      ]
+    },
+    "reaction_a": {
+      "loop": false,
+      "frames": [
+        [
+          0,
+          80
+        ],
+        [
+          4,
+          470
+        ],
+        [
+          2,
+          115
+        ],
+        [
+          0,
+          180
+        ]
+      ]
+    },
+    "reaction_b": {
+      "loop": false,
+      "frames": [
+        [
+          0,
+          70
+        ],
+        [
+          5,
+          520
+        ],
+        [
+          3,
+          125
+        ],
+        [
+          2,
+          100
+        ],
+        [
+          0,
+          180
+        ]
+      ]
+    }
+  }
+}
+

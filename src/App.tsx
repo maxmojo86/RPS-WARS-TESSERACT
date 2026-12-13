@@ -1,4 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  CommentaryDirector,
+  type ActiveCommentatorCue,
+} from './commentary/commentaryDirector';
+import {
+  DEFAULT_COMMENTATOR_MANIFEST,
+  loadCommentatorsManifest,
+  type CommentatorsManifest,
+} from './commentary/commentatorManifest';
+import { CommentatorOverlay } from './components/CommentatorOverlay';
 import { MatchHud, type TouchControlCallbacks } from './components/MatchHud';
 import { PrivateRoomModal } from './components/PrivateRoomModal';
 import { ResultOverlay, TitleOverlay } from './components/TitleAndResultOverlays';
@@ -34,12 +44,37 @@ export default function App() {
   const [selectedFaction, setSelectedFaction] = useState<FactionId>('rock');
   const localFactionRef = useRef<FactionId>('rock');
   const [muted, setMuted] = useState(false);
+  const [commentaryEnabled, setCommentaryEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = window.localStorage.getItem('tesseract_commentary_enabled');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const commentaryEnabledRef = useRef<boolean>(commentaryEnabled);
+  const [commentatorManifest, setCommentatorManifest] = useState<CommentatorsManifest>(
+    DEFAULT_COMMENTATOR_MANIFEST,
+  );
+  const commentaryDirectorRef = useRef<CommentaryDirector>(
+    new CommentaryDirector(DEFAULT_COMMENTATOR_MANIFEST),
+  );
+  const [activeCommentatorCue, setActiveCommentatorCue] =
+    useState<ActiveCommentatorCue | null>(null);
+  const [commentaryNowMs, setCommentaryNowMs] = useState<number>(() =>
+    typeof performance !== 'undefined' ? performance.now() : 0,
+  );
   const [showTouchControls, setShowTouchControls] = useState<boolean>(() => detectTouchDevice());
 
   const [hudSnapshot, setHudSnapshot] = useState<MatchSnapshot>(() =>
     engineRef.current.getSnapshot(false),
   );
   const latestOnlineSnapRef = useRef<MatchSnapshot | null>(null);
+  const onlineEventDedupRef = useRef<{ lastTick: number; seenIds: Set<number> }>({
+    lastTick: -1,
+    seenIds: new Set<number>(),
+  });
 
   const [caption, setCaption] = useState<string | null>(null);
   const [captionFaction, setCaptionFaction] = useState<FactionId | null>(null);
@@ -52,6 +87,7 @@ export default function App() {
   const [netError, setNetError] = useState<string | null>(null);
   const [clientId, setClientId] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<RoomStatePayload | null>(null);
+  const roomCodeRef = useRef<string | null>(null);
 
   // Live combined keyboard + multi-touch input state
   const keysDownRef = useRef<Set<string>>(new Set());
@@ -72,13 +108,81 @@ export default function App() {
     }, ms);
   }, []);
 
+  const syncCommentaryCueState = useCallback((cue: ActiveCommentatorCue | null, nowMs: number) => {
+    setActiveCommentatorCue((prev) => {
+      if (prev === cue) return prev;
+      if (prev && cue && prev.id === cue.id && prev.plan.totalDurationMs === cue.plan.totalDurationMs) {
+        return prev;
+      }
+      return cue;
+    });
+    if (cue) {
+      setCommentaryNowMs(nowMs);
+    }
+  }, []);
+
+  const clearCommentaryState = useCallback((reasonKey: string) => {
+    commentaryDirectorRef.current.reset(reasonKey);
+    onlineEventDedupRef.current = { lastTick: -1, seenIds: new Set<number>() };
+    setActiveCommentatorCue(null);
+  }, []);
+
+  // Load commentators.json manifest on mount & sync initial enabled flag
+  useEffect(() => {
+    commentaryDirectorRef.current.setEnabled(commentaryEnabledRef.current);
+    let mounted = true;
+    void loadCommentatorsManifest().then((m) => {
+      if (!mounted) return;
+      setCommentatorManifest(m);
+      commentaryDirectorRef.current.setManifest(m);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Smooth sprite-frame ticker strictly while a commentator pop-up is on screen
+  useEffect(() => {
+    if (!activeCommentatorCue) return;
+    let active = true;
+    let rafId = 0;
+
+    const stepClock = () => {
+      if (!active) return;
+      const now = performance.now();
+      const current = commentaryDirectorRef.current.tick(now);
+      setCommentaryNowMs(now);
+      if (!current || current.id !== activeCommentatorCue.id) {
+        setActiveCommentatorCue(current);
+      }
+      if (current) {
+        rafId = requestAnimationFrame(stepClock);
+      }
+    };
+
+    rafId = requestAnimationFrame(stepClock);
+    return () => {
+      active = false;
+      cancelAnimationFrame(rafId);
+    };
+  }, [activeCommentatorCue]);
+
   const handleGameEvents = useCallback(
     (events: GameEvent[]) => {
       if (events.length === 0) return;
       sceneRef.current?.processVisualEvents(events);
       for (const ev of events) {
-        audioRef.current.playEvent(ev);
+        const isWelcome = ev.kind === 'announcement' && ev.label === 'Welcome to the Tesseract';
+        audioRef.current.playEvent(
+          ev,
+          isWelcome
+            ? () => commentaryDirectorRef.current.notifyWelcomeSpeechEnded(performance.now())
+            : undefined,
+        );
         if (ev.label) {
+          if (isWelcome && commentaryEnabledRef.current) {
+            continue;
+          }
           const duration = ev.kind === 'announcement' || ev.kind === 'goal' ? 3000 : 2000;
           showAnnouncementCaption(ev.label, ev.faction ?? null, duration);
         }
@@ -226,6 +330,8 @@ export default function App() {
         if (onlineSnap) {
           scene.syncAndRender(onlineSnap, localFactionRef.current, dt);
         }
+        const cue = commentaryDirectorRef.current.tick(now);
+        syncCommentaryCueState(cue, now);
       } else {
         // Local simulation: live AI showcase behind Title/Lobby, or interactive Quick Play
         accumulator += dt;
@@ -248,13 +354,20 @@ export default function App() {
         }
 
         const events = engineRef.current.consumeEvents();
+        const snap = engineRef.current.getSnapshot(false);
         if (mode === 'quick_play') {
           handleGameEvents(events);
+          const cue = commentaryDirectorRef.current.ingestSnapshot(
+            snap,
+            events,
+            now,
+            'quick_play',
+          );
+          syncCommentaryCueState(cue, now);
         } else {
           scene.processVisualEvents(events);
         }
 
-        const snap = engineRef.current.getSnapshot(false);
         scene.syncAndRender(
           snap,
           mode === 'quick_play' ? localFactionRef.current : null,
@@ -285,7 +398,7 @@ export default function App() {
       scene.dispose();
       sceneRef.current = null;
     };
-  }, [buildCurrentInput, handleGameEvents]);
+  }, [buildCurrentInput, handleGameEvents, syncCommentaryCueState]);
 
   // Clean up WebSocket on unmount
   useEffect(() => {
@@ -309,6 +422,7 @@ export default function App() {
             },
             onRoomState: (room) => {
               setRoomState(room);
+              roomCodeRef.current = room.code;
               setNetError(null);
               const myId = netClientRef.current?.clientId;
               const mine = room.players.find((p) => p.clientId === myId);
@@ -317,16 +431,40 @@ export default function App() {
                 setSelectedFaction(mine.faction);
               }
               if (room.started && screenModeRef.current !== 'private_match') {
+                clearCommentaryState(`room:${room.code}`);
                 screenModeRef.current = 'private_match';
                 setScreenMode('private_match');
               }
             },
             onMatchSnapshot: (snap) => {
+              const now = performance.now();
+              const dedup = onlineEventDedupRef.current;
+              if (dedup.lastTick >= 0 && snap.tick < dedup.lastTick) {
+                dedup.seenIds.clear();
+              }
+              dedup.lastTick = snap.tick;
+
               latestOnlineSnapRef.current = snap;
               setHudSnapshot(snap);
-              if (snap.events && snap.events.length > 0) {
-                handleGameEvents(snap.events);
+
+              const rawEvents = snap.events ?? [];
+              const unseenEvents: GameEvent[] = [];
+              for (const ev of rawEvents) {
+                if (!dedup.seenIds.has(ev.id)) {
+                  dedup.seenIds.add(ev.id);
+                  unseenEvents.push(ev);
+                }
               }
+              if (unseenEvents.length > 0) {
+                handleGameEvents(unseenEvents);
+              }
+              const cue = commentaryDirectorRef.current.ingestSnapshot(
+                snap,
+                rawEvents,
+                now,
+                `room:${roomCodeRef.current ?? 'online'}`,
+              );
+              syncCommentaryCueState(cue, now);
             },
             onError: (msg) => {
               setNetError(msg);
@@ -337,57 +475,100 @@ export default function App() {
       }
       netClientRef.current.connect(urlToUse ?? serverUrl);
     },
-    [handleGameEvents, serverUrl],
+    [clearCommentaryState, handleGameEvents, serverUrl, syncCommentaryCueState],
   );
 
   const handleStartQuickPlay = useCallback(() => {
     audioRef.current.unlock();
     localFactionRef.current = selectedFaction;
+    clearCommentaryState('quick_play');
+    setCaption(null);
     engineRef.current.resetMatch([selectedFaction]);
     const initEvents = engineRef.current.consumeEvents();
+    const initSnap = engineRef.current.getSnapshot(false);
+    const now = performance.now();
     handleGameEvents(initEvents);
-    setHudSnapshot(engineRef.current.getSnapshot(false));
+    const cue = commentaryDirectorRef.current.ingestSnapshot(
+      initSnap,
+      initEvents,
+      now,
+      'quick_play',
+    );
+    syncCommentaryCueState(cue, now);
+    setHudSnapshot(initSnap);
     screenModeRef.current = 'quick_play';
     setScreenMode('quick_play');
-  }, [handleGameEvents, selectedFaction]);
+  }, [clearCommentaryState, handleGameEvents, selectedFaction, syncCommentaryCueState]);
 
   const handleRematch = useCallback(() => {
     audioRef.current.unlock();
+    setCaption(null);
     if (screenModeRef.current === 'private_match') {
+      clearCommentaryState(`room:${roomCodeRef.current ?? 'online'}`);
       netClientRef.current?.requestRematch();
       return;
     }
+    clearCommentaryState('quick_play_rematch');
     engineRef.current.resetMatch([localFactionRef.current]);
     const initEvents = engineRef.current.consumeEvents();
+    const initSnap = engineRef.current.getSnapshot(false);
+    const now = performance.now();
     handleGameEvents(initEvents);
-    setHudSnapshot(engineRef.current.getSnapshot(false));
-  }, [handleGameEvents]);
+    const cue = commentaryDirectorRef.current.ingestSnapshot(
+      initSnap,
+      initEvents,
+      now,
+      'quick_play',
+    );
+    syncCommentaryCueState(cue, now);
+    setHudSnapshot(initSnap);
+  }, [clearCommentaryState, handleGameEvents, syncCommentaryCueState]);
 
   const handleExitToTitle = useCallback(() => {
     if (screenModeRef.current === 'private_match') {
       netClientRef.current?.leaveRoom();
       netClientRef.current?.disconnect();
       setRoomState(null);
+      roomCodeRef.current = null;
       latestOnlineSnapRef.current = null;
     }
+    clearCommentaryState('exit_title');
     engineRef.current.resetMatch([]);
     screenModeRef.current = 'title';
     setScreenMode('title');
     setCaption(null);
-  }, []);
+  }, [clearCommentaryState]);
 
   const handleOpenPrivateRoom = useCallback(() => {
     audioRef.current.unlock();
+    clearCommentaryState('open_private_lobby');
     setNetError(null);
     screenModeRef.current = 'private_lobby';
     setScreenMode('private_lobby');
     ensureNetClient(serverUrl);
-  }, [ensureNetClient, serverUrl]);
+  }, [clearCommentaryState, ensureNetClient, serverUrl]);
 
   const handleToggleMute = useCallback(() => {
     setMuted((prev) => {
       const next = !prev;
       audioRef.current.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleCommentary = useCallback(() => {
+    setCommentaryEnabled((prev) => {
+      const next = !prev;
+      commentaryEnabledRef.current = next;
+      commentaryDirectorRef.current.setEnabled(next);
+      if (!next) {
+        setActiveCommentatorCue(null);
+      }
+      try {
+        window.localStorage.setItem('tesseract_commentary_enabled', String(next));
+      } catch {
+        // ignore storage restrictions
+      }
       return next;
     });
   }, []);
@@ -419,6 +600,7 @@ export default function App() {
           : engineRef.current.getSnapshot(false),
       getEngine: () => engineRef.current,
       getMode: () => screenModeRef.current,
+      getCommentaryDirector: () => commentaryDirectorRef.current,
       createEmptyInput,
     };
   }, []);
@@ -461,12 +643,16 @@ export default function App() {
           onLeaveRoom={() => {
             netClientRef.current?.leaveRoom();
             setRoomState(null);
+            roomCodeRef.current = null;
+            clearCommentaryState('leave_room');
           }}
           onPickFaction={(f) => netClientRef.current?.pickFaction(f)}
           onToggleReady={() => netClientRef.current?.toggleReady()}
           onCloseToQuickPlay={() => {
             netClientRef.current?.disconnect();
             setRoomState(null);
+            roomCodeRef.current = null;
+            clearCommentaryState('close_lobby');
             screenModeRef.current = 'title';
             setScreenMode('title');
           }}
@@ -482,6 +668,8 @@ export default function App() {
           captionFaction={captionFaction}
           muted={muted}
           onToggleMute={handleToggleMute}
+          commentaryEnabled={commentaryEnabled}
+          onToggleCommentary={handleToggleCommentary}
           onExitToTitle={handleExitToTitle}
           showTouchControls={showTouchControls}
           onToggleTouchControls={() => setShowTouchControls((v) => !v)}
@@ -489,6 +677,16 @@ export default function App() {
           connectionStatus={connectionStatus}
           roomCode={roomState?.code ?? null}
           touchCallbacks={touchCallbacks}
+        />
+      )}
+
+      {/* Non-Interactive 2D Claymation Commentator Pop-Up Overlay */}
+      {isInMatch && commentaryEnabled && (
+        <CommentatorOverlay
+          cue={activeCommentatorCue}
+          manifest={commentatorManifest}
+          showTouchControls={showTouchControls}
+          nowMs={commentaryNowMs}
         />
       )}
 
