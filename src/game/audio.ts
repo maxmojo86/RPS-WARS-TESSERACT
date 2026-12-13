@@ -1,0 +1,162 @@
+import type { GameEvent } from './types';
+
+/**
+ * Procedural Web Audio synthesizer & captioned stadium announcer.
+ * Zero external audio assets; respects mute strictly and never blocks match start
+ * if Web Audio or speechSynthesis is unavailable.
+ */
+export class StadiumAudio {
+  private ctx: AudioContext | null = null;
+  public muted = false;
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (muted && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore if speech synthesis unavailable
+      }
+    }
+  }
+
+  public unlock(): void {
+    if (this.muted || typeof window === 'undefined') return;
+    try {
+      if (!this.ctx) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          this.ctx = new AudioCtx();
+        }
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+    } catch {
+      // Audio unavailable
+    }
+  }
+
+  public announceWelcome(): void {
+    if (this.muted) return;
+    this.unlock();
+    this.playStadiumFanfare();
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance('Welcome to the Tesseract');
+        utter.rate = 0.96;
+        utter.pitch = 0.88;
+        utter.volume = 0.95;
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Speech playback unavailable; match proceeds cleanly with caption!
+      }
+    }
+  }
+
+  private playTone(
+    freqStart: number,
+    freqEnd: number,
+    duration: number,
+    type: OscillatorType,
+    gainPeak: number,
+    delay = 0,
+  ): void {
+    if (this.muted || !this.ctx) return;
+    try {
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freqStart, now);
+      if (freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(gainPeak, now + Math.min(0.02, duration * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch {
+      // ignore audio glitches
+    }
+  }
+
+  private playStadiumFanfare(): void {
+    // Architectural stadium triad chord (C4 - G4 - C5)
+    this.playTone(261.6, 261.6, 0.55, 'triangle', 0.09, 0.0);
+    this.playTone(392.0, 392.0, 0.55, 'triangle', 0.08, 0.07);
+    this.playTone(523.2, 523.2, 0.72, 'sine', 0.09, 0.14);
+  }
+
+  public playEvent(ev: GameEvent): void {
+    if (this.muted) return;
+    this.unlock();
+
+    switch (ev.kind) {
+      case 'pass':
+        this.playTone(210, 110, 0.1, 'triangle', 0.12);
+        break;
+      case 'shot':
+        this.playTone(170, 58, 0.18, 'sawtooth', 0.16);
+        this.playTone(320, 140, 0.12, 'triangle', 0.09);
+        break;
+      case 'poke':
+        this.playTone(420, 260, 0.08, 'square', 0.07);
+        break;
+      case 'wall_bank':
+        this.playTone(520, 340, 0.11, 'sine', 0.1);
+        break;
+      case 'sig_ready':
+        // Crisp short ready cue when signature hold becomes available
+        this.playTone(587.3, 880, 0.11, 'sine', 0.09);
+        break;
+      case 'sig_trigger':
+        if (ev.actionType === 'sig_rock') {
+          this.playTone(135, 62, 0.24, 'triangle', 0.18);
+        } else if (ev.actionType === 'sig_scissors') {
+          this.playTone(760, 290, 0.16, 'sawtooth', 0.11);
+        } else if (ev.actionType === 'sig_paper') {
+          this.playTone(340, 620, 0.17, 'sine', 0.11);
+        }
+        break;
+      case 'whiff':
+        this.playTone(220, 120, 0.12, 'sine', 0.06);
+        break;
+      case 'clash_uncontested':
+        this.playTone(180, 75, 0.16, 'triangle', 0.15);
+        break;
+      case 'clash_rps':
+        this.playTone(150, 55, 0.26, 'sawtooth', 0.16);
+        this.playTone(440, 660, 0.22, 'triangle', 0.12, 0.04);
+        break;
+      case 'clash_signature':
+        // Resonant counter impact gong
+        this.playTone(120, 48, 0.34, 'sawtooth', 0.18);
+        this.playTone(523.2, 783.9, 0.28, 'triangle', 0.14, 0.03);
+        this.playTone(1046.5, 1046.5, 0.22, 'sine', 0.08, 0.07);
+        break;
+      case 'clash_trade':
+        this.playTone(290, 160, 0.2, 'square', 0.1);
+        this.playTone(310, 180, 0.2, 'square', 0.08, 0.03);
+        break;
+      case 'goal':
+        this.playTone(261.6, 261.6, 0.25, 'sawtooth', 0.13, 0);
+        this.playTone(329.6, 329.6, 0.25, 'sawtooth', 0.13, 0.08);
+        this.playTone(392.0, 392.0, 0.35, 'sawtooth', 0.14, 0.16);
+        this.playTone(523.2, 523.2, 0.55, 'triangle', 0.16, 0.24);
+        break;
+      case 'announcement':
+        if (ev.label === 'Welcome to the Tesseract') {
+          this.announceWelcome();
+        }
+        break;
+    }
+  }
+}

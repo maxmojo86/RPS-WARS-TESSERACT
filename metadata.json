@@ -1,0 +1,6 @@
+{
+  "name": "RPS WARS: TESSERACT",
+  "description": "1v1v1 3D hexagonal arcade football featuring Rock, Paper, and Scissors squads with competitive signature clashes and private multiplayer rooms.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
